@@ -1,0 +1,1035 @@
+import {graphActionBoundsRange,graphActionHittable,interpretActionGraph,runActionGraph,sampleGraphPath} from './graph-combat.js';
+import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
+import {resolveFacing} from '/gtlibrary/gtfx/targeting.js';
+import {maxStats} from './stats.js';
+import {addEquipmentShield,battleStyleFor,consumeEquipmentShield,equipmentDamage,equipmentDebuffResistance,magnitude,onEquipmentDamage,pruneEquipmentShield,supportsShield,teamRelicOptions} from './equipment.js';
+import {applyPoisonAilment,applyPoisonBuff,clearPoisonAilment,tickPoisonAilment} from './ailment-poison.js';
+import {advanceShortDash,boundsDistance,findApproachPath,hasClearMovement,moveCharacter,moveFollowingCharacter,overlapsArea,projectileContact,selectFleeDirection,steerAroundContact} from './movement.js';
+import {BattleRiskMap} from './risk-map.js';
+import {applyRosterBattleLeave,applyRosterBattleStart,canUseRosterAction,chargeActionRange,rosterAction,selectRosterActionTarget,tickForestElfOption} from './roster-actions.js';
+import {bethDarkBallOptionId} from './formation.js';
+const dist=(a,b)=>Math.hypot(a[0]-b[0],a[2]-b[2]);
+const normalize=v=>{const l=Math.hypot(v[0],v[2]);return l?[v[0]/l,0,v[2]/l]:[1,0,0];};
+const relative=(p,o)=>[p[0]-o[0],0,p[2]-o[2]];
+const lower=s=>String(s||'').toLowerCase();
+const ailmentNames={down:'击倒',poison:'重伤',aerial:'击飞'};
+const noelHoldout='buff_gnome_doctor_role_0';
+const aggroFields={melee:'Melee',tanker:'Tanker',projectile:'Projectile',supporter:'Supporter'};
+const preference=(observer,target)=>observer.hero.spec[aggroFields[target.hero.spec.CoopClass]+'AggroModifier']??1;
+const buffClasses={SymbolAttackScale:'TotalAttackScale',SymbolDefenseScale:'DefenseScale'};
+const damageResistanceClasses=new Set(['DamageResistance','StackableDamageResistance']);
+const damageElementAliases={Basic:'None',Water:'Ice'};
+const defaultBattleSeed=20261130;
+export function mixBattleSeed(value){
+ value=Math.imul(value^(value>>>16),0x7feb352d);
+ value=Math.imul(value^(value>>>15),0x846ca68b);
+ return (value^(value>>>16))>>>0;
+}
+const nativeOptionIndexes=new WeakMap();
+const optionFragments={special:'special_option',cwp:'cwp_option',manual:'manual_option',support:'support_option'};
+const indexFirst=(rows,key)=>{
+ const index=new Map();
+ for(const row of rows)if(!index.has(row[key]))index.set(row[key],row);
+ return index;
+};
+function optionIndex(native){
+ let index=nativeOptionIndexes.get(native);
+ if(!index){
+  const rows=Object.values(native.options);
+  const named=Object.fromEntries(Object.entries(optionFragments).map(([kind,fragment])=>
+   [kind,rows.find(o=>o.Name.includes('_myth_'+fragment))??rows.find(o=>o.Name.endsWith('_'+fragment))??{}]));
+  index={named,byId:indexFirst(rows,'Id')};nativeOptionIndexes.set(native,index);
+ }
+ return index;
+}
+const supportCanInterrupt=new Set(['basic','role','cwp']);
+const usesChargeState=u=>u.hero.ai?.Name?.startsWith('PartyMemberCharge:');
+const usesPersistentAttackState=u=>u.hero.ai?.Name?.startsWith('PartyMemberPersisten:');
+const usesProjectileState=u=>usesPersistentAttackState(u)||usesChargeState(u)||u.hero.ai?.Name?.startsWith('PartyMemberProjectile');
+const usesSupportTriggerState=u=>u.hero.ai?.Name?.startsWith('PartyMemberSupportTrigger:');
+const usesMeleeTriggerState=u=>usesSupportTriggerState(u)||u.hero.ai?.Name?.startsWith('PartyMemberMeleeTrigger:');
+const canAct=(u,time)=>u.hp>0&&u.stunUntil<=time&&!(u.ailment?.until>time);
+const isDebuff=(spec,level)=>spec.ClassName==='SilenceWeaponSkill'||Object.keys(spec).some(key=>
+ !key.startsWith('Duration')&&/(Base|Add)$/.test(key)&&magnitude(spec,key.replace(/(Base|Add)$/,''),level)<0);
+
+export class Colosseum {
+ constructor(roster,resources,options,{onEvent,onAction,onMovementBlocked,equipmentCatalog,accountBonuses=[{},{}],headless=false}={}){
+  Object.assign(this,{roster,resources,options,onEvent,onAction,onMovementBlocked,equipmentCatalog,accountBonuses,headless});this.rng=new UnityRand(defaultBattleSeed);this.state='formation';this.time=0;this.units=[];this.pending=[];this.sequence=0;this.duration=120;this.manual=false;this.bounds={minX:-8,maxX:8,minZ:-4,maxZ:4};this.buffIndexes=new WeakMap();
+ }
+ prepareFormation(placements){
+  const relicSets=teamRelicOptions(placements,this.equipmentCatalog);
+  return placements.map((p,i)=>{
+   const hero=this.roster.heroes.find(h=>h.key===p.key),resource=this.resources.get(p.key);
+   const stats=maxStats(hero,this.roster,this.options,p.equipment,this.equipmentCatalog,relicSets[i],this.accountBonuses[p.team]);
+   return {hero,resource,stats};
+  });
+ }
+ setSeed(seed){
+  this.seed=seed===undefined?defaultBattleSeed:seed>>>0;this.seedActions=seed!==undefined;
+  this.rng=new UnityRand(this.seed);
+ }
+ reset(placements,seed,prepared){
+  this.setSeed(seed);
+  this.time=0;this.pending=[];this.sequence=0;this.state='formation';this.winner=null;this.winnerHpRatio=null;this.supportReadyAt=[.5,.5];this.activeGraphs=new Set();this.riskMap=new BattleRiskMap();
+  this.fleePool=[];
+  const formation=prepared??this.prepareFormation(placements);
+  this.units=placements.map((p,i)=>{
+   const {hero,resource,stats}=formation[i];
+   const maxHp=this.roomHp(stats,p.leader);
+   const stamina=hero.spec.Stamina;
+   return {id:i+1,...p,hero,resource,stats,maxHp,hp:maxHp,shield:0,position:p.position.slice(),origin:p.position.slice(),facing:p.facing??(p.team===0?'right':'left'),buffs:new Map(),gauges:{down:0,poison:0,aerial:0},ailment:null,combo:0,stamina,staminaMax:stamina,stunUntil:0,readyAt:0,action:null,cooldowns:{role:0,cwp:0,support:0},cooldownCycle:{cwp:0},holdoutHits:0,aggro:new Map(),targetId:null,metrics:{damage:0,shield:0},lastSpecial:-Infinity,passiveTime:-Infinity,usedThreshold:false};
+  });
+  for(const team of new Set(this.units.map(u=>u.team))){
+   const members=this.units.filter(u=>u.team===team),auras=new Map();
+   for(const source of members)for(const [id,level]of Object.entries(source.stats.options)){
+    const o=this.options[id];if(!o?.IsPartyBuff||!o.BuffId)continue;
+    const aura=auras.get(o.BuffId);
+    if(aura)aura.level+=level;
+    else auras.set(o.BuffId,{source,level});
+   }
+   for(const [id,{source,level}] of auras){
+    const spec=this.buffSpec(source,id);
+    if(spec)for(const u of members)this.buff(u,spec.Name,source,level,Infinity,true);
+   }
+   for(const u of members){
+    u.maxHp=u.hp=this.roomHp(u.stats,u.leader,this.buffValue(u,'HpScale','HpScale'));
+    const skill=u.hero.weapon.skill,action=this.actionBy(u,'cwp');
+    // The native display shows the unmodified cost divided by the base refill rate.
+    u.weaponManaCost=Number.isFinite(action?.ManaCostBase)?
+     action.ManaCostBase-(action.ManaCostAdd??0)*(skill.levels.at(-1)-1):skill.cooldown.at(-1)*this.baseManaRefill();
+    u.manaSpeed=this.manaSpeed(u);
+    u.cooldowns.cwp=u.cooldownCycle.cwp=this.cwpCooldown(u);
+   }
+  }
+  for(const seira of this.units.filter(u=>u.hero.key==='bridge_messenger'))for(const enemy of this.enemies(seira)){
+   const role=this.roleAction(enemy),delay=this.option(seira,'special').CoolTime||2;
+   if(role?.Role==='Charge'){
+    // Native RoleActionIsAvailable reads UseLeft for charge actions.
+    enemy.roleUses=role.UseCount;
+    enemy.roleRechargeAt=Math.max(enemy.roleRechargeAt??0,role.CoolTime)+delay;
+   }else enemy.cooldowns.role=Math.max(enemy.cooldowns.role,role?.CoolTime||0)+delay;
+  }
+  this.emit('reset');
+ }
+ start(seed){
+  if(this.state!=='formation')return;
+  if(seed!==undefined)this.setSeed(seed);
+  // The asynchronous stage sends StageControlStart before BattleStart.
+  for(const member of this.units.filter(u=>u.hp>0)){
+   const activation=this.leaderOpeningBuff(member);
+   if(activation)this.buff(member,activation.spec.Name,activation.leader,activation.level,undefined,true);
+  }
+  this.state='running';this.emit('start');
+  for(const u of this.units){
+   for(const rate of u.stats.battleStartShieldRates)this.shield(u,u,Math.fround(u.maxHp*Math.fround(rate)));
+   applyRosterBattleStart(this,u);
+  }
+ }
+ applyBattleTolerances({allyTaunt=1,taunt=1,training=1,performance=1}){
+  if(this.state!=='formation')throw Error('战斗公差须在开局前应用');
+  const offense=training*performance,durability=training/performance;
+  for(const u of this.units){
+   if(u.hero.spec.CoopClass==='tanker')u.tauntScale=u.team===0?allyTaunt:taunt;
+   if(u.team!==1||(offense===1&&durability===1))continue;
+   const {stats}=u;
+   u.stats={...stats,attack:stats.attack*offense,dps:stats.dps*offense,rawDps:stats.rawDps*offense,
+    defense:stats.defense*durability,rawHp:stats.rawHp*durability,hp:Math.max(1,Math.trunc(stats.hp*durability))};
+   u.hp=u.maxHp=Math.max(1,Math.trunc(u.maxHp*durability));
+  }
+ }
+ leaderOpeningBuff(member){
+  const leader=this.team(member).find(u=>u.leader);
+  if(!leader)return null;
+  const bonus=this.actionBy(leader,'myth')?.BuffInfo?.find(row=>row.Content==='Default');
+  const spec=bonus&&this.buffSpec(leader,bonus.BuffName);
+  return spec?{spec,level:bonus.Level,leader}:null;
+ }
+ team(u){return this.units.filter(v=>v.team===u.team&&v.hp>0);}
+ enemies(u){return this.units.filter(v=>v.team!==u.team&&v.hp>0);}
+ get(id){return Number.isInteger(id)?this.units[id-1]:undefined;}
+ openingTargets(){
+  // Use a separate set of locks so formation previews never prime the battle.
+  const preview=Object.assign(Object.create(Colosseum.prototype),{time:0,
+   units:this.units.map(u=>({...u,targetId:null,aggro:new Map(),action:null,followPath:null,blockTarget:null}))});
+  return preview.units.map(u=>[u.id,preview.target(u)?.id]);
+ }
+ buffIndex(u){
+  const native=u.resource.native;
+  let index=this.buffIndexes.get(native);
+  if(!index){
+   const rows=[...Object.values(native.buffs),...Object.values(this.equipmentCatalog?.buffSpecs??{})];
+   index={rows,byName:indexFirst(rows,'Name'),byId:indexFirst(rows,'Id')};this.buffIndexes.set(native,index);
+  }
+  return index;
+ }
+ buffSpecs(u){return this.buffIndex(u).rows;}
+ buffSpec(u,key){const index=this.buffIndex(u);return (typeof key==='number'?index.byId:index.byName).get(key);}
+ option(u,kind){return optionIndex(u.resource.native).named[kind]??{};}
+ optionById(u,id){return optionIndex(u.resource.native).byId.get(id);}
+ battleStyle(u){return battleStyleFor(u);}
+ actionBy(u,type){const n=u.resource.native,style=this.battleStyle(u),weapon=n.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]||u.hero.profile.weapon];
+  if(type==='cwp')return n.actions[weapon.action];
+  if(type==='basic'){const names=style.ClassBattleActions||style.ManualBattleActions;return n.actions[names[u.combo%names.length]];}
+  if(type==='role'){
+   if(u.hero.key==='invaderknight'&&(u.bethDarkBall===false||!n.heroOptionIds[u.hero.spec.Name]?.includes(bethDarkBallOptionId)))return;
+   const names=supportsShield(u.hero)?style.BattleActions:Object.keys(n.actions);
+   return names.map(name=>n.actions[name]).find(a=>a&&/^(GraphRole:|Role)/.test(a.Name));
+  }
+  if(type==='support'){
+   const support=Object.values(n.options).find(o=>o.Class==='BattleAction'&&/^(GraphSupport:|BasicSupport:)/.test(o.BattleActionName));
+   if(support&&n.actions[support.BattleActionName])return n.actions[support.BattleActionName];
+  }
+  return Object.values(n.actions).find(a=>type==='myth'?/^(GraphMyth:|Myth)/.test(a.Name):/^(GraphSupport:|BasicSupport:)/.test(a.Name));
+ }
+ roleAction(u){return this.actionBy(u,'role');}
+ canChain(u,target){
+  const trigger=lower(this.actionBy(u,'support')?.Trigger),ailment=target?.ailment;
+  return u.hp>0&&target?.hp>0&&u.cooldowns.support<=this.time&&ailment?.until>this.time&&(trigger==='all'||trigger===ailment.kind);
+ }
+ partyChainActive(party){
+  return party.some(unit=>unit.action?.kind==='support'&&unit.action.end>this.time+1e-9);
+ }
+ chainHudTarget(leader){
+  if(!leader||leader.hp<=0)return null;
+  const party=this.team(leader),facing={left:[-1,0],right:[1,0],front:[0,-1],back:[0,1]}[leader.facing];
+  const distance=enemy=>dist(leader.position,enemy.position);
+  const candidates=this.enemies(leader).filter(enemy=>distance(enemy)<=7&&party.some(u=>this.canChain(u,enemy)));
+  const inFront=enemy=>(enemy.position[0]-leader.position[0])*facing[0]+(enemy.position[2]-leader.position[2])*facing[1]>=distance(enemy)*Math.SQRT1_2;
+  candidates.sort((a,b)=>Number(inFront(b))-Number(inFront(a))||distance(a)-distance(b));
+  return candidates[0]??null;
+ }
+ chainCaster(leader,target){
+  const party=this.team(leader);
+  if(this.partyChainActive(party))return null;
+  // The late-update callbacks run in character registration order, which follows the preset slots.
+  return party.find(member=>(!member.action||supportCanInterrupt.has(member.action.kind))&&canAct(member,this.time)&&this.canChain(member,target))??null;
+ }
+ trySupportActions(){
+  for(const leader of this.units.filter(u=>u.leader&&u.hp>0)){
+   if(this.time+1e-9<this.supportReadyAt[leader.team]||this.manual&&leader.team===0)continue;
+   const target=this.chainHudTarget(leader);
+   if(!target)continue;
+   const member=this.chainCaster(leader,target);
+   if(member)this.perform(member,'support',false,target);
+  }
+ }
+ addAggro(source,observer,amount,taunt=false,duration=0){
+  if(source.team===observer.team||source.hp<=0||observer.hp<=0||amount<=0)return;
+  const scale=Math.fround((1+this.buffValue(source,'AggroGrantScale','Scale'))*preference(observer,source));
+  const added=Math.fround(Math.fround(amount*(taunt?(source.tauntScale??1):1))*scale);
+  if(added<=0)return;
+  let entry=observer.aggro.get(source.id);
+  if(!entry)observer.aggro.set(source.id,entry={value:0,at:this.time});
+  if(duration>0)(entry.temporary??=[]).push({value:added,expires:this.time+duration});
+  else{entry.value=Math.fround(entry.value+added);entry.at=this.time;}
+ }
+ aggroValue(observer,sourceId){
+  const entry=observer.aggro.get(sourceId);
+  if(!entry||!(this.get(sourceId)?.hp>0))return 0;
+  let value=entry.value;
+  for(const grant of entry.temporary??[])if(grant.expires>this.time)value=Math.fround(value+grant.value);
+  return value;
+ }
+ expireAggro(observer){
+  for(const [id,entry] of observer.aggro){
+   const source=this.get(id);
+   if(!source||source.hp<=0){observer.aggro.delete(id);continue;}
+   if(entry.temporary)entry.temporary=entry.temporary.filter(grant=>grant.expires>this.time);
+   if(this.time-entry.at>5&&boundsDistance(observer.position,source.position)>8)entry.value=0;
+   if(!entry.value&&!entry.temporary?.length)observer.aggro.delete(id);
+  }
+ }
+ aggroDps(unit){return Math.fround(Math.fround(unit.stats.rawDps)*Math.fround(1+Math.max(0,Math.min(1,unit.stats.critical))));}
+ target(u){
+  const candidates=this.enemies(u),current=candidates.find(v=>v.id===u.targetId);
+  const distance=v=>dist(u.position,v.position);
+  const threat=v=>this.aggroValue(u,v?.id);
+  const projectile=usesProjectileState(u)&&u.hero.ai.IsBlockedByWall!==false;
+  const closest=valid=>valid.reduce((nearest,enemy)=>!nearest||distance(enemy)<distance(nearest)?enemy:nearest,
+   valid.includes(current)?current:null);
+  if(projectile){
+   // A follow or persistent attack has its own target. Ordinary damage does not select a new one.
+   if(current&&!u.refreshTarget)return current;
+   u.refreshTarget=false;
+   return this.selectTarget(u,closest(candidates),current?'nearest':'search');
+  }
+  // Ordinary aggro is read by OnTarget. Keep the current lock during follow
+  // and until the timed idle substate entered after an action has finished.
+  if(current&&(u.action||u.followPath||this.time<(u.targetSearchAt??0)))return current;
+  const inSupportRange=enemy=>distance(enemy)<=(u.hero.ai.MaxTargetDistance??Infinity);
+  const select=(enemy,reason)=>{
+   if(usesSupportTriggerState(u)&&enemy&&!inSupportRange(enemy)){
+    const nearer=closest(candidates);
+    if(nearer&&inSupportRange(nearer))return this.selectTarget(u,nearer,'nearestInRange');
+   }
+   return this.selectTarget(u,enemy,reason);
+  };
+  let strongest=current;
+  for(const candidate of candidates)if(threat(candidate)>threat(strongest))strongest=candidate;
+  u.mostAggroTarget=threat(strongest)>0?strongest.id:null;
+  if(current&&u.blockTarget?.id===current.id&&u.blockTarget.aggro===u.mostAggroTarget)return current;
+  u.blockTarget=null;
+  if(threat(strongest)>0){
+   const gap=Math.fround(boundsDistance(u.position,strongest.position));
+   const multiplier=Math.fround(gap<=5?1.1:1.3);
+   const threshold=Math.fround(Math.fround(threat(current))*multiplier);
+   const selected=current&&Math.fround(threat(strongest))<=threshold?current:strongest;
+   return select(selected,'aggro');
+  }
+  // SearchTargetWithCharacter keeps a valid existing target before its allocation fallback.
+  if(current)return select(current,'held');
+  const locks=v=>this.units.filter(other=>other!==u&&other.hp>0&&other.targetId===v.id).length;
+  let selected=current;
+  for(const candidate of candidates){
+   if(!selected||preference(u,candidate)>preference(u,selected)||
+    (preference(u,candidate)===preference(u,selected)&&
+     (locks(candidate)<locks(selected)||(locks(candidate)===locks(selected)&&distance(candidate)<distance(selected)))))selected=candidate;
+  }
+  return select(selected,'search');
+ }
+ selectTarget(u,selected,reason){
+  const target=selected?.id??null,previous=u.targetId;
+  if(previous!==target){
+   u.targetId=target;
+   u.followPath=null;
+   u.refreshTarget=false;
+   this.emit('target',{unit:u.id,previous,target,reason});
+  }
+  return selected??null;
+ }
+ enterTargetIdle(u){
+  if(!usesMeleeTriggerState(u))return;
+  u.followPath=null;
+  u.blockTarget=null;
+  u.targetSearchAt=this.time+(u.hero.ai.IdleTime??0);
+ }
+ cancelAction(u,reason){
+  const action=u.action;
+  if(!action)return;
+  u.action=null;
+  if(u.hp>0)this.enterTargetIdle(u);
+  action.cancelled=true;
+  for(const {sender,id} of this.riskMap.ranges.values())if(sender===u)this.riskMap.remove(u,id);
+  this.emit('action-cancel',{unit:u.id,kind:action.kind,token:action.token,reason});
+ }
+ buff(u,name,sender=u,level=0,duration,preBattle=false){
+  const spec=this.buffSpec(sender,name);if(!spec)return;
+  if(spec.ClassName==='MultipleGroup'){for(let i=0;i<spec.BuffId.length;i++){const b=this.buffSpec(sender,spec.BuffId[i]);if(b)this.buff(u,b.Name,sender,spec.Level[i],duration,preBattle);}return;}
+  if(spec.ClassName==='DebuffCure'){this.cure(u);return;}
+  if(spec.ClassName==='Shield'){
+   const amount=Math.trunc(Math.fround((spec.ShieldBase??0)+(spec.ShieldAdd??0)*level));
+   const lifetime=duration??spec.Duration;
+   this.shield(sender,u,amount,lifetime>=0?lifetime:undefined);
+   return;
+  }
+  if(spec.ClassName==='Poison'){applyPoisonBuff(this,u,sender,spec,level);return;}
+  const nativeDuration=(spec.Duration??spec.DurationBase??0)+(spec.DurationAdd||0)*level;
+  const lifetime=duration??nativeDuration;
+  if(isDebuff(spec,level)&&lifetime>=0){
+   // DamageResistanceBuff and DefenseScaleBuff share the negative-defense category.
+   const type=damageResistanceClasses.has(spec.ClassName)||magnitude(spec,'DefenseScale',level)<0?'Defense':magnitude(spec,'AttackScale',level)<0?'Attack':null;
+   const equipment=type?equipmentDebuffResistance(u,type):0;
+   const chance=1-(1-equipment)*(1-this.buffValue(u,'DebuffResistanceScale','Scale'));
+   if(chance>=1||chance>0&&this.rng.nextFloat()<chance)return;
+  }
+  const key=spec.BuffGroup||name,old=u.buffs.get(key),cap=spec.StackCap||1,stack=Math.min(cap,(old?.stacks||0)+1);
+  // Same native group uses the strongest magnitude; refresh duration.
+  const strength=s=>Math.max(...Object.entries(s).filter(([k,v])=>/(Base|Add)$/.test(k)&&typeof v==='number').map(([,v])=>Math.abs(v)),0);
+  const chosen=old&&old.expires>this.time&&strength(old.spec)>strength(spec)?old.spec:spec;
+  u.buffs.set(key,{spec:chosen,name:chosen.Name,stacks:stack,level,preBattle,
+   senderId:chosen===spec?sender.id:old.senderId,expires:lifetime<0?Infinity:this.time+lifetime});
+  if(name===noelHoldout)u.holdoutHits=0;
+  this.emit('buff',{unit:u.id,name});
+  return true;
+ }
+ buffValue(u,cls,field,element){
+  let value=0;
+  for(const b of u.buffs.values())if(b.expires>this.time&&
+   (element==null||b.spec.Elemental===element)&&
+   (b.spec.ClassName===cls||b.spec.ClassName==='Stackable'+cls||buffClasses[b.spec.ClassName]===cls)){
+   value+=magnitude(b.spec,field,b.level)*b.stacks;
+  }
+  return value;
+ }
+ cure(u){clearPoisonAilment(u);for(const[k,b]of u.buffs)if(isDebuff(b.spec,b.level))u.buffs.delete(k);}
+ roomHp(stats,leader,buff=0){
+  const {HpModifier,LeaderHpModifier}=this.roster.colosseum;
+  return Math.max(1,Math.trunc(Math.fround(Math.fround(stats.rawHp*(1+buff))*HpModifier*(leader?LeaderHpModifier:1))));
+ }
+ recovery(u){return u.stats.recovery*(1+this.buffValue(u,'RecoveryScale','RecoveryScale'));}
+ baseManaRefill(){return this.equipmentCatalog?.manaPerSecond??10;}
+ manaSpeed(u){return Math.max(.01,1+u.stats.regen+this.buffValue(u,'ManaRegenScale','Scale'));}
+ manaRefill(u){return this.baseManaRefill()*this.manaSpeed(u);}
+ cwpCooldown(u){return u.weaponManaCost/this.manaRefill(u);}
+ refreshCwp(u){
+  const speed=this.manaSpeed(u);
+  if(speed===u.manaSpeed)return;
+  const remaining=Math.max(0,u.cooldowns.cwp-this.time);
+  u.cooldowns.cwp=this.time+remaining*u.manaSpeed/speed;
+  u.cooldownCycle.cwp=this.cwpCooldown(u);
+  u.manaSpeed=speed;
+ }
+ attackScale(u){
+  const element=this.buffValue(u,'ElementalAttackScale','AttackScale',u.hero.spec.ElementalType);
+  // Both buff classes contribute to the per-element attack accumulator.
+  return Math.max(0,1+element+this.buffValue(u,'TotalAttackScale','AttackScale'));
+ }
+ defense(u,channel){return u.stats.defense*Math.max(0,1+this.buffValue(u,'DefenseScale','DefenseScale')+(channel?this.buffValue(u,channel+'DefenseScale','DefenseScale'):0));}
+ critical(u){
+  let value=u.stats.critical+this.buffValue(u,'Critical','Critical')/100;
+  for(const buff of u.buffs.values())if(buff.expires>this.time&&buff.spec.ClassName==='CriticalPerMatchElemental'){
+   const count=this.units.filter(member=>member.team===u.team&&member.hero.spec.ElementalType===buff.spec.ElementalType).length;
+   value+=Math.min(buff.spec.MaxCritical,count*buff.spec.EachCritical)/100;
+  }
+  return value;
+ }
+ drainShield(u,damage,ratio){this.shield(u,u,Math.trunc(Math.fround(damage*Math.fround(ratio))));}
+ shield(sender,target,amount,duration){
+  if(target.hp<=0||amount<=0)return;
+  // BuffManager receives a rounded Int32. Native shield callers round ties to even.
+  const integer=Math.floor(amount);
+  amount=amount-integer===.5&&integer%2===0?integer:Math.round(amount);
+  if(!amount)return;
+  pruneEquipmentShield(target,this.time);
+  const cap=Math.trunc(target.maxHp*this.roster.battleConstants.maxPersistentShieldFactor);
+  const granted=Math.min(amount,Math.max(0,cap-target.shield));
+  if(!granted)return;
+  target.shield+=granted;
+  if(duration!=null)addEquipmentShield(target,granted,this.time+duration);
+  sender.metrics.shield+=granted;
+  this.emit('shield',{unit:target.id,source:sender.id,amount:granted});
+  if(target.hero.key==='gnomedoctor'){
+   const special=this.option(target,'special');
+   if(this.time-target.lastSpecial>=special.CoolTime){
+    target.lastSpecial=this.time;
+    for(const ally of this.team(target)){this.buff(ally,special.BuffName,target);this.buff(ally,special.DefenseBuffName,target);}
+   }
+  }
+ }
+ heal(sender,target,amount){const value=Math.max(0,Math.min(Math.trunc(amount),target.maxHp-target.hp));target.hp+=value;this.emit('heal',{unit:target.id,amount:value});}
+ passiveModifiers(u,t){let attack=1,defense=1;
+  if(u.hero.key==='fallenqueen'){const o=this.option(u,'special');attack+=o.DamageModifier;defense-=o.ReductionModifier;}
+  if(u.hero.key==='idolcaptain'&&u.action?.kind==='basic')defense-=this.option(u,'cwp').DamageReduceModifier;
+  if(u.hero.key==='invaderknight'){const o=this.option(u,'special'),count=this.enemies(u).filter(v=>dist(v.position,u.position)<=o.Range).length;attack+=Math.min(o.MaxDamageModifier,o.DamageModifier*count);defense-=Math.min(o.MaxReductionModifier,o.ReductionModifier*count);}
+  if(u.hero.key==='firstbishop'){const o=this.option(u,'special'),team=this.team(u).filter(v=>v!==u),fire=team.filter(v=>v.hero.spec.ElementalType==='Fire').length;attack+=o.DamageModifier+Math.min(o.MaxDamageModifier,fire*o.DamageAddModifier);defense-=o.DamageReduceModifier+Math.min(o.MaxDamageReduceModifier,(team.length-fire)*o.DamageAddModifier);}
+  if(u.hero.key==='gnomedoctor'){
+   if(u.shield>0)defense*=1-this.option(u,'special').DamageReduceModifier;
+   if(this.hasBuff(u,noelHoldout))defense*=1-this.option(u,'cwp').DamageReduceModifier;
+  }
+  if(u.hero.key==='fireharpy')defense*=1-this.option(u,'special').ReductionModifier;
+  if(u.hero.key==='summerrie'){
+   const special=this.option(u,'special');
+   if(u.hp/u.maxHp>=special.HpRatio)defense*=1-special.ReductionModifier;
+   else attack*=1+special.DamageModifier;
+  }
+  if(u.hero.key==='adelanoble'){
+   const special=this.option(u,'special'),living=this.team(u).length;
+   const dead=this.units.filter(member=>member.team===u.team&&member.hp<=0).length;
+   attack+=Math.min((dead+1)*special.DamageModifier,special.MaxDamageModifier)+(living===1?special.DamageModifierLoneSurvive:0);
+   defense*=1-Math.min((Math.max(1,living)+1)*special.DefenceModifier,special.MaxDefenceModifier);
+  }
+  if(u.hero.key==='sunyeo'&&this.hasBuff(u,this.option(u,'cwp').RoleHitBuffName))defense*=1-this.option(u,'cwp').DefenceModifier;
+  if(u.hero.key==='bridge_driver'&&u.bridgeDriverSpinning)defense*=1-this.option(u,'special').DamageReduceModifier;
+  return {attack,defense};
+ }
+ damage(u,t,event,kind){
+  const type=event.damageType||'Melee',downfall=type==='Downfall',dot=type==='DotDamage'||downfall;
+  if(!t||t.team===u.team||t.hp<=0||!dot&&!event.continueAfterDeath&&u.hp<=0||[...t.buffs.values()].some(b=>b.expires>this.time&&b.spec.ClassName==='NoDamage'))return 0;
+  pruneEquipmentShield(t,this.time);
+  const field=type==='Melee'?'Melee':'Projectile';
+  const gear=equipmentDamage(this,u,t);
+  let modifier=event.modifier??1;if(!Number.isFinite(modifier))throw Error('原生伤害系数不是有限数');
+  const channelAttack=dot?1:Math.max(0,1+this.buffValue(u,field+'AttackScale','AttackScale'));
+  const defense=this.defense(t,dot?null:field);
+  const critResistance=gear.criticalResistance+this.buffValue(t,'CriticalResistance','CriticalResistance');
+  const supportCritical=kind==='support'?this.buffValue(u,'SupportCritical','Critical')/100:0;
+  const crit=Math.min(1,this.critical(u)+supportCritical-critResistance/100),critical=!dot&&(event.forceCritical||this.rng.nextFloat()<crit);
+  const criticalScale=gear.criticalScale+this.buffValue(u,'CriticalMultiplierScale','CriticalScale');
+  const nativeElement=u.hero.spec.ElementalType,nativeOther=t.hero.spec.ElementalType;
+  const element=damageElementAliases[nativeElement]??nativeElement,other=damageElementAliases[nativeOther]??nativeOther;
+  const affinity=1-(this.roster.elementalResistance[other]?.[element]??0)/100;
+  const elemental=affinity*(1-this.buffValue(t,'DamageResistance','Resistance',element)/100);
+  let skill=1;
+  if(!event.skipActionScale){
+   if(kind==='support'||kind==='cwp')skill=Math.max(0,1+u.stats.skill+this.buffValue(u,'SuperSkillScale','AttackScale'))*(this.roster.colosseum.SuperAttackModifier??1);
+   if(kind==='basic'||kind==='role')skill=Math.max(0,1+this.buffValue(u,'NormalSkillScale','AttackScale'));
+  }
+  const hitAilment=t.ailment?.kind,ailmentBonus=hitAilment==='down'&&type==='Melee'||hitAilment==='aerial'&&type==='Projectile'?1.5:1;
+  const attack=event.useRawAttack?u.stats.attack:u.stats.dps;
+  const raw=attack*modifier*this.attackScale(u)*channelAttack*this.passiveModifiers(u,t).attack*elemental*skill*ailmentBonus*gear.attack*(critical?2+criticalScale:1);
+  const resistance=dot?equipmentDebuffResistance(t,downfall?'Downfall':'Poison'):0;
+  const protection=this.passiveModifiers(t,u).defense*gear.defense*(1-resistance);
+  const adjusted=downfall?t.maxHp*modifier*(1-resistance):(raw*100/(100+defense)-gear.flat)*protection;
+  const amount=Math.max(0,Math.trunc(adjusted)),absorbed=Math.min(t.shield,amount);
+  consumeEquipmentShield(t,absorbed);
+  t.shield-=absorbed;t.hp=Math.max(0,t.hp-amount+absorbed);u.metrics.damage+=amount;
+  this.addAggro(u,t,amount);
+  if(t.hero.key==='forestelf')t.forestElfBuffAt=this.time+this.option(t,'special').RequireTime;
+  this.emit('damage',{unit:t.id,source:u.id,amount,critical,damageType:type});
+  if(t.hp>0&&event.ailment)this.applyAilment(t,event.ailment,event.forceAilment,event.ailmentRatio??1,u);
+  if(t.hp>0&&event.stun){
+   const defense=t.hero.spec.StunDefense??0;
+   const duration=event.stunFactor==null?event.stun/(1+defense):event.stunFactor>defense?event.stun:0;
+   if(duration)t.stunUntil=Math.max(t.stunUntil,this.time+duration);
+  }
+  if(t.hp===0){
+   t.death={at:this.time};
+   this.cancelAction(t,'death');
+   applyRosterBattleLeave(this,t);
+   this.emit('death',{unit:t.id});
+  }
+  onEquipmentDamage(this,u,t,event);
+  if(event.equipmentProc||dot)return amount;
+  if(u.hero.key==='legendaryhero'&&amount>0&&this.time-u.lastSpecial>=1){
+   u.lastSpecial=this.time;
+   this.buff(u,this.option(u,'special').OnHitBuffName,u);
+  }
+  if(t.hero.key==='firstbishop'&&this.time-t.passiveTime>=this.option(t,'cwp').CoolTime){t.passiveTime=this.time;for(const a of this.team(t).filter(v=>v.hero.spec.ElementalType==='Fire'))this.buff(a,this.option(t,'cwp').BuffName,t);}
+  if(u.hero.key==='villainredhood'&&!event.passive&&this.time-u.passiveTime>=1){
+   u.passiveTime=this.time;this.buff(u,this.option(u,'special').BuffName,u);
+  }
+  if(t.hp>0&&t.hero.key==='succubusnoble'&&!event.passive){
+   const special=this.option(t,'special');
+   if(this.time-(t.succubusDefendedAt??-Infinity)>=special.CoolTime){
+    t.succubusDefendedAt=this.time;this.buff(u,special.DebuffName,t);
+   }
+   if(this.time-t.passiveTime>=special.CoolTimeForSelf){
+    t.passiveTime=this.time;this.buff(t,special.BuffName,t);
+   }
+  }
+  return amount;
+ }
+ seiraWeaponTrigger(u){
+  const option=this.option(u,'cwp'),party=this.team(u);
+  for(const ally of party)this.buff(ally,option.DefBuffName,u);
+  if(this.time<(u.seiraShieldReadyAt??0)||!party.some(ally=>ally.hp/ally.maxHp<=option.HpRatio))return;
+  u.seiraShieldReadyAt=this.time+option.CoolTime;
+  for(const ally of party)this.buff(ally,option.ShiledBuffName,u,ally.maxHp*option.ShiledAmount);
+ }
+ secondBishopTrigger(u,optionId,info,origin,kind){
+  const native=u.resource.native,row=this.optionById(u,optionId);
+  const graph=native.graphs[row?.GraphName];
+  if(!graph)return;
+  if(optionId===320689){
+   if(this.time-u.lastSpecial<row.CoolTime)return;
+   u.lastSpecial=this.time;
+  }
+  const target=this.get(info.target?.combatId);
+  const current=target?.hp>0?target:this.get(u.targetId)??this.enemies(u)[0];
+  if(!current)return;
+  const targetPosition=info.position?.map((n,i)=>n+origin[i]-u.position[i]);
+  const options=this.context(u,current);
+  const live={position:id=>{const v=this.get(id);return v?.hp>0?relative(v.position,u.position):null;},overlapsArea,
+   dispatchStageOption:()=>true,
+   onEvents:events=>{
+    for(const event of events){
+     const reader=this.get(event.target);
+     if(event.type==='ApplyDamage'&&reader?.hp>0)this.damage(u,reader,event,kind);
+     if(event.type==='ApplyBuff'&&reader?.hp>0)this.buff(reader,event.name,u,event.level);
+     if(event.type==='PublishTriggerOption'&&event.optionId===310689)
+      this.secondBishopTrigger(u,310689,event.info,u.position,kind);
+    }
+   }};
+  const module=runActionGraph(graph,u.resource.index,{...options,action:row,
+   optionTrigger:{...info,position:targetPosition},live,headless:true});
+  module.next();
+ }
+ applyAilment(t,info,force,ratio,u){
+  const kind=lower(info.kind||info.AilmentType);if(!(kind in t.gauges))return;
+  if(!force&&t.ailment?.kind===kind&&t.ailment.until>this.time)return;
+  const resist=t.hero.spec[{down:'DownResistance',poison:'PoisonResistance',aerial:'AerialResistance'}[kind]]||0;
+  t.gauges[kind]+=force?100:(info.gauge||0)*(1-resist)*ratio;
+  if(t.gauges[kind]>=100){
+   t.gauges[kind]=0;
+   t.ailment={kind,at:this.time,until:this.time+this.roster.battleConstants.commonAilmentDuration,source:u.id,facing:t.facing};
+   t.stunUntil=Math.max(t.stunUntil,t.ailment.until);
+   this.cancelAction(t,kind);
+   t.refreshTarget=true;t.followPath=null;
+   t.attackWindow=0;this.stopFleeing(t);t.moving=false;
+   if(kind==='poison')applyPoisonAilment(this,t,u,info);
+   if(t.hero.key==='legendaryhero'){
+    const special=this.option(t,'special');
+    for(const ally of this.team(t))this.buff(ally,special.OnAilmentBuffName,t);
+   }
+   for(const rie of this.team(t).filter(v=>v.hero.key==='summerrie')){
+    for(const ally of this.team(rie))this.buff(ally,this.option(rie,'special').BuffName,rie);
+   }
+   this.emit('ailment',{unit:t.id,kind,source:u.id});
+  }
+ }
+ emit(type,detail){this.onEvent?.({type,time:this.time,...detail});}
+ schedule(at,fn){
+  let low=0,high=this.pending.length;
+  while(low<high){
+   const mid=(low+high)>>1;
+   if(this.pending[mid].at<=at)low=mid+1;else high=mid;
+  }
+  this.pending.splice(low,0,{at,fn});
+ }
+ context(u,target){
+  const n=u.resource.native,ordered=[target,...this.enemies(u).filter(e=>e!==target)],origin=u.position.slice();
+  const seed=this.seedActions?mixBattleSeed(this.seed+Math.imul(this.sequence+1,0x9e3779b9)):defaultBattleSeed;
+  const nativeOptions=n.heroOptionIds[u.hero.spec.Name];
+  const optionIds=[...(u.hero.key==='invaderknight'&&u.bethDarkBall===false?nativeOptions.filter(id=>id!==bethDarkBallOptionId):nativeOptions),
+   ...n.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]].optionIds];
+  return {native:n,ownerId:u.id,isLeader:u.leader,ownerElement:u.hero.spec.ElementalType,hpRatio:u.hp/u.maxHp,maxHp:u.maxHp,maxHpById:Object.fromEntries(this.units.map(e=>[e.id,e.maxHp])),buffStacks:Object.fromEntries([...u.buffs.values()].map(b=>[b.name,b.stacks])),targetPosition:relative(target.position,origin),secondaryTargets:ordered.slice(1).map(e=>relative(e.position,origin)),targetIds:ordered.map(e=>e.id),targetElements:ordered.map(e=>e.hero?.spec.ElementalType),targetHpRatios:ordered.map(e=>e.hp/e.maxHp),direction:target.id===null?u.facing:resolveFacing('auto',target.position,origin),stamina:u.stamina,optionIds,allies:this.team(u).filter(e=>e!==u).map(e=>({combatId:e.id,position:relative(e.position,origin),elementalType:e.hero.spec.ElementalType,isLeader:e.leader,hpRatio:e.hp/e.maxHp})),activeBuffs:[...u.buffs.values()].filter(b=>b.expires>this.time).map(b=>b.name),skillLevel:u.hero.weapon.skill.levels.at(-1),attackToDps:1,seed,headless:this.headless,exclusiveWeapon:true};
+ }
+ perform(u,kind,force=false,target=null){
+  const canInterrupt=kind==='support'&&supportCanInterrupt.has(u.action?.kind)||
+   kind==='cwp'&&u.action?.kind==='basic'&&usesPersistentAttackState(u);
+  const interrupted=canInterrupt?u.action:null;
+  if(u.hp<=0||u.action&&!interrupted||!force&&!canAct(u,this.time))return false;
+  if(kind==='myth')return false;
+  if(kind!=='basic'&&!force&&this.time+1e-9<u.cooldowns[kind])return false;
+  if(kind==='cwp'&&!u.leader&&!force)return false;
+  if(kind==='cwp'&&this.hasSilence(u)&&!force)return false;
+  const explicitTarget=target,locked=target??this.target(u);
+  const source=this.actionBy(u,kind);if(!locked||!source)return false;
+  if(kind==='role'&&source.Role==='Charge'&&u.roleUses===0&&!force)return false;
+  if(kind==='support'&&!force&&(!this.canChain(u,locked)||this.partyChainActive(this.team(u))))return false;
+  if(kind==='basic'&&!force&&usesProjectileState(u)&&!this.canAimProjectile(u,locked,u.position))return false;
+  const a={...source};
+  const mythIds=Array.isArray(a.MythOptionId)?a.MythOptionId:[a.MythOptionId];for(const id of mythIds){const row=this.optionById(u,id);if(row)Object.assign(a,row,{Name:source.Name});}
+  if(source.Name==='ManualSummerAndroid')a.ModifierBase=source.ModifierBase*(1+(this.optionById(u,source.MythOptionId)?.ModifierBase??0));
+  const extraRound=kind==='basic'&&this.dabinExtraRound(u);
+  if(extraRound)Object.assign(a,this.optionById(u,320596),this.option(u,'special'),{Name:source.Name,StaminaPerAction:0});
+  const graph=u.resource.native.graphs[a.GraphName];
+  const continuing=kind==='basic'&&u.hero.ai?.IsMovingAttack&&u.attackWindow>this.time;
+  if(!graph&&!force&&!continuing&&!canUseRosterAction(this,u,locked,kind,a))return false;
+  target=force&&explicitTarget?explicitTarget:selectRosterActionTarget(this,u,kind,a,locked);
+  // Native search without a match appends the current facing without a target.
+  target??={id:null,position:u.position,hp:0,maxHp:1};
+  const options=this.context(u,target);
+  if(extraRound)options.dabinExtraRound=true;
+  if(kind==='basic'&&usesChargeState(u)){
+   const {ChargeMinDelay:min,ChargeMaxDelay:max}=u.hero.ai;
+   options.chargeDuration=min+(max-min)*this.rng.nextFloat();
+  }
+  options.characterStamina=u.hero.spec.Stamina;options.breakAttack=u.stamina<=(a.StaminaPerAction||0);
+  options.characterDps=this.aggroDps(u);
+  options.characterMaxHp=Math.trunc(u.stats.rawHp*(1+this.buffValue(u,'HpScale','HpScale')));
+  if(u.hero.key==='bridge_driver'){
+   options.hitCount=u.roleCharge??0;
+   if(kind==='role'&&!force&&options.hitCount<a.UseCount)return false;
+  }
+  const noelRole=kind==='role'&&u.hero.key==='gnomedoctor';
+  const holdout=noelRole&&this.hasBuff(u,noelHoldout);
+  if(noelRole){
+   if(!force&&!this.noelRoleAvailable(u,source))return false;
+   options.initialVariables={is_holdout:holdout};
+  }
+  if(graph&&!force&&!continuing&&!graphActionHittable(graph,u.resource.index,{...options,action:a}))return false;
+  let module;
+  if(graph){module=interpretActionGraph(graph,u.resource.index,{...options,action:a});module.id=kind;}
+  else module=this.luaModule(u,kind,a,options,target);
+  if(!module||!Number.isFinite(module.actor.end))throw Error('原生动作未能生成：'+a.Name);
+  if(interrupted)this.cancelAction(u,kind);
+  const start=this.time,origin=u.position.slice(),end=Math.max(.05,module.actor.end),token=++this.sequence;
+  const movingAttack=kind==='basic'&&u.hero.ai?.IsMovingAttack;
+  const release=movingAttack&&module.graphTrace?.events.find(e=>e.type==='SetIsControllingCharacter'&&e.time===0);
+  const controlsMovement=release?.controlsMovement??!module.movementRelease;
+  u.facing=options.direction;
+  const runtimeDash=!!graph&&module.graphTrace.events.some(event=>event.type==='PlayDash');
+  const activeAction=u.action={kind,source:a,module,start,end:start+end,origin,token,targetId:target.id,motion:[0,0,0],controlsMovement,runtimeDash,
+   dash:module.dash?{...module.dash}:null};
+  u.readyAt=start+end;
+  if(kind==='basic'){
+   u.combo++;u.stamina=module.graphTrace?.stamina?.after??u.stamina;
+   if(movingAttack&&!force&&!(u.attackWindow>start))u.attackWindow=start+Math.max(end,u.hero.ai.AttackLifeTime);
+  }else{u.attackWindow=0;this.stopFleeing(u);}
+  if(kind==='cwp'){
+   const cooldown=this.cwpCooldown(u);
+   u.manaSpeed=this.manaSpeed(u);
+   u.cooldownCycle.cwp=cooldown;
+   u.cooldowns.cwp=start+cooldown;
+  }
+  else if(kind==='support'){
+   u.cooldowns.support=start+(a.Cooltime??a.CoolTime??20);
+   this.supportReadyAt[u.team]=start+.5;
+   const team=this.team(u);
+   for(const seira of team.filter(ally=>ally.hero.key==='bridge_messenger'))for(const ally of team){
+    this.buff(ally,'buff_bridge_messenger_myth_cwp_option_0',seira);
+    this.buff(ally,'buff_bridge_messenger_myth_cwp_option_1',seira);
+   }
+  }
+  else if(kind==='role'&&(!noelRole||holdout)){
+   const graphCooldown=graph?.nodes.find(node=>node.$type==='CharacterTool.SetupRoleParameter')?.defaultValues?.CoolTime?.$content;
+   if(a.Role==='Charge'){
+    u.roleUses=Math.max(0,(u.roleUses??a.UseCount)-1);
+    u.roleRechargeAt??=start+a.CoolTime;
+   }else u.cooldowns.role=start+(a.CoolTime??a.LimitCoolTime??graphCooldown??6);
+   if(u.hero.key==='bridge_driver')u.roleCharge=Math.max(0,(u.roleCharge??0)-a.UseCount);
+  }
+  const apply=event=>{
+   if(event.type==='AttackRangeEnd')this.riskMap.remove(u,event.id);
+   if(u.hp<=0)return;const t=this.get(event.target)??u;
+   if(event.type==='AttackRangeUpdate')this.riskMap.update(u,event.id,event.grids,event.value);
+   if(event.type==='ApplyDamage')this.damage(u,t,event,kind);
+   if(event.type==='ApplyBuff'&&t.hp>0)this.buff(t,event.name,u,event.level);
+   if(event.type==='RemoveBuff')for(const[k,b]of u.buffs)if(b.name===event.name)u.buffs.delete(k);
+   if(event.type==='ApplyHeal')this.heal(u,t,event.amount);
+   if(event.type==='ApplyAggro'&&event.target!=null)this.addAggro(u,t,event.amount,true,event.duration);
+   if(event.type==='PublishTriggerOption'&&event.optionId===320677&&u.hero.key==='gnomedoctor'){
+    const amount=this.recovery(u)*this.option(u,'special').HealMultiplier;
+    for(const ally of this.team(u))this.shield(u,ally,amount);
+   }
+   if(event.type==='PublishTriggerOption'&&event.optionId===310695&&u.hero.key==='bridge_messenger')this.seiraWeaponTrigger(u);
+   if(event.type==='PublishTriggerOption'&&u.hero.key==='secondbishop'&&[310689,320689].includes(event.optionId))
+    this.secondBishopTrigger(u,event.optionId,event.info,origin,kind);
+   if(event.type==='PublishTriggerOption'&&event.optionId===320698&&u.hero.key==='bridge_driver')u.bridgeDriverSpinning=event.info.integer>0;
+   if(event.type==='CureAllDebuff')this.cure(t);
+   if(event.type==='ResetAggro')for(const opponent of this.enemies(u))opponent.aggro.delete(u.id);
+   if(event.type==='SetIsControllingCharacter'&&u.action?.token===token)u.action.controlsMovement=event.controlsMovement;
+   if(event.type==='PlayDash'&&u.action?.token===token)activeAction.dash={...event};
+   if(event.type==='PublishSyncAction'&&event.actionName==='GraphRole:GnomeDoctor'&&this.hasBuff(u,noelHoldout))u.holdoutHits+=event.info.integers?.[0]??0;
+   if(event.type==='PublishSyncAction'&&event.actionName==='GraphRole:BridgeDriver'){
+    const role=this.roleAction(u),added=event.info.integers?.[0]??0;
+    u.roleCharge=Math.min(role.UseCount*role.LimitCount,(u.roleCharge??0)+added);
+   }
+   if(event.type==='ChangeCrashBehaviour'&&u.action?.token===token)u.action.passCharacterCollision=event.passCharacters;
+  };
+  if(graph){
+   const walls=this.bounds.walls?.map(w=>({...w,center:relative(w.center,origin)}));
+   const live={position:id=>{const body=this.get(id);return body?.hp>0?relative(body.position,origin):null;}, overlapsArea,
+    hasBuff:(id,name)=>this.get(id)?.hp>0&&this.hasBuff(this.get(id),name),
+    buffStack:(id,name)=>[...(this.get(id)?.buffs.values()??[])].find(buff=>buff.name===name&&buff.expires>this.time)?.stacks??0,
+    cancelled:()=>activeAction.cancelled,
+    dispatchStageOption:id=>id===310695&&u.hero.key==='bridge_messenger'||id===320698&&u.hero.key==='bridge_driver'||
+     u.hero.key==='secondbishop'&&[310689,320689].includes(id),
+    projectileContact:(from,to,candidates,spec)=>projectileContact(from,to,candidates,spec,walls),
+    onEvents:entries=>entries.forEach(apply)};
+   const runner=runActionGraph(graph,u.resource.index,{...options,action:a,live,headless:true});
+   this.activeGraphs.add({u,runner,start,frame:-1});
+  }else{
+   for(const event of module.graphTrace?.events||[])this.schedule(start+Math.max(0,event.time),()=>{
+    if(activeAction.cancelled)return;
+    if(event.run){if(u.hp>0)event.run();}
+    else apply(event);
+   });
+  }
+  const trigger=kind==='support'?target.ailment:null;
+  this.onAction?.(u,module,options);
+  this.emit('action',{unit:u.id,kind,name:a.Name,target:target.id,...(trigger&&{triggerAilment:trigger.kind,ailmentSince:trigger.at})});
+  return true;
+ }
+ hasBuff(u,name){return [...u.buffs.values()].some(b=>b.name===name&&b.expires>this.time);}
+ dabinExtraRound(u){return u.hero.key==='sunyeo'&&this.hasBuff(u,this.optionById(u,320596).RoleBuffName);}
+ noelRoleAvailable(u,source){
+  return this.hasBuff(u,noelHoldout)?u.holdoutHits>=source.UseCount:u.hp/u.maxHp<=source.UsableHpRatio;
+ }
+ luaModule(u,kind,a,options,target){
+  const module=this.headless?u.resource.combatModule(a,options):this.visualLuaModule(u,kind,options);
+  if(rosterAction(this,u,kind,a,options,target,module))return module;
+  const events=[];
+  if(u.hero.key==='gnomedoctor'&&kind==='support'){
+   events.push({time:a.AttackTiming,type:'ApplyDamage',target:target.id,modifier:a.TotalDpsMult,
+    damageType:a.BaseDamageType,ailment:{kind:a.Connect,gauge:100},forceAilment:true});
+   this.schedule(this.time+a.Duration,()=>{
+    if(u.hp<=0)return;
+    const amount=this.recovery(u)*a.HealMultiplier;
+    for(const ally of this.team(u))this.shield(u,ally,amount);
+   });
+  }
+  module.graphTrace={events,stamina:{before:u.stamina,after:u.stamina}};return module;
+ }
+ visualLuaModule(u,kind,options){
+  // Visual timelines were recovered from these exact Lua source files by GTLibrary.
+  const style=this.battleStyle(u),comboLength=(style.ClassBattleActions||style.ManualBattleActions).length;
+  const modules=u.resource.modules(supportsShield(u.hero)?{...options,shield:!!u.stats.shieldItem}:options);
+  let prefix=options.dabinExtraRound?'basic-bonus':kind==='basic'?`basic-${u.combo%comboLength+1}`:kind;
+  if(kind==='basic'&&u.hero.key==='villainredhood'){
+   const magazine=u.resource.native.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]].magazineSize;
+   prefix=u.stamina<=u.staminaMax/magazine+1e-6?'basic-2':this.time>=(u.launcherEnhancedAt??0)?'basic-enhanced':'basic-1';
+  }
+  if(kind==='basic'&&usesChargeState(u)){
+   const enhanced=this.hasBuff(u,this.optionById(u,20350350).RoleBuffName),reverse=u.combo%2?'reverse-':'';
+   const level=options.chargeDuration>=.6?'lv2':'lv1';
+   prefix=`basic-charge-${enhanced?'enhanced-':''}${reverse}${level}`;
+  }
+  const visual=modules.find(m=>m.id===prefix)||modules.find(m=>m.id===kind)||modules.find(m=>m.id.startsWith(kind+'-'));
+  if(!visual)throw Error('缺少原生 Lua 表现：'+prefix);
+  const module={...visual,actor:structuredClone(visual.actor),tracks:visual.tracks.map(t=>({...t,link:{...t.link}}))};
+  if(kind==='basic'&&visual.chargeState){
+   const original=visual.chargeState.chargeDuration,delay=options.chargeDuration-original;
+   const shift=t=>t>=original?t+delay:t*options.chargeDuration/original;
+   module.actor.end+=delay;
+   module.duration+=delay;
+   for(const clip of module.actor.clips){clip.start=shift(clip.start);if(clip.end!=null)clip.end=shift(clip.end);}
+   for(const track of module.tracks){
+    track.link.delay=shift(track.link.delay);
+    track.link.fxEnd=shift(track.link.fxEnd);
+    if(track.link.motionPath)track.link.motionPath=track.link.motionPath.map(point=>({...point,time:shift(point.time)}));
+   }
+  }
+  return module;
+ }
+ canAimProjectile(u,target,from,blockers){
+  const ai=u.hero.ai;
+  if(ai.IsBlockedByWall===false)return true;
+  blockers??=ai.IsPenetrating?[]:this.enemies(u).filter(enemy=>enemy!==target);
+  const start=[from[0],from[1]+.375,from[2]],end=[target.position[0],target.position[1]+.375,target.position[2]];
+  return !projectileContact(start,end,blockers,{HitBoxWidth:0},this.bounds.walls);
+ }
+ moveForRange(u,target,dt,scale=1){
+  const ai=u.hero.ai;
+  const projectile=usesProjectileState(u);
+  const aiRange=projectile?(ai?.MaxTargetDistance||5):ai?.MinTargetDistance??.1;
+  // Before the first stamina shot, the graph can require a closer position
+  // than the AI state's outer following radius.
+  const staminaGraph=ai?.Name?.startsWith('PartyMemberProjectilePersistenV2:')&&!this.isPersistentAttack(u)
+   ?u.resource.native.graphs[this.actionBy(u,'basic')?.GraphName]:null;
+  const firingRange=usesChargeState(u)?chargeActionRange(this,u):graphActionBoundsRange(staminaGraph);
+  const useBounds=!projectile||firingRange!=null;
+  const distanceToTarget=useBounds?position=>boundsDistance(position,target.position):position=>dist(position,target.position);
+  const distance=distanceToTarget(u.position);
+  const range=firingRange??aiRange;
+  const from=u.position;
+  const blockers=projectile&&!ai.IsPenetrating?this.enemies(u).filter(enemy=>enemy!==target):[];
+  const canAim=position=>!projectile||this.canAimProjectile(u,target,position,blockers);
+  if(distance<=range+(firingRange==null?1e-5:0)&&canAim(from)){u.followPath=null;return false;}
+  const direction=normalize(relative(target.position,from));
+  const approach=from.map((value,axis)=>value+direction[axis]*Math.max(0,distance-range));
+  const prior=u.followPath;
+  // The native following state requests a tile route even across open floor.
+  if(!prior||prior.target!==target.id||prior.range!==range||this.time>prior.retryAt+1e-8){
+   u.followPath={target:target.id,range,retryAt:this.time+.1,
+    points:findApproachPath(u,target,range,this.bounds,position=>this.riskMap.riskAt(u.team,position),projectile?canAim:undefined,distanceToTarget)};
+   // The update returns after requesting a new path. Its next update sends movement.
+   u.moving=false;
+   return true;
+  }
+  const destination=u.followPath?.points[0]??approach;
+  const step=Math.min(this.moveSpeed(u,'IsDashFollowing',scale)*dt,dist(from,destination));
+  const heading=normalize(relative(destination,from));
+  // Straight-projectile following passes IsPenetrating as the anticipatory steering flag.
+  const drive=!projectile||ai.IsPenetrating?steerAroundContact(u,target,heading,this.units,this.bounds):heading;
+  const pointAt=length=>from.map((value,axis)=>value+drive[axis]*length);
+  let requested=pointAt(step);
+  if(distanceToTarget(requested)<range&&canAim(requested)){
+   let above=0,below=step;
+   for(let i=0;i<18;i++){
+    const middle=(above+below)/2;
+    if(distanceToTarget(pointAt(middle))>range)above=middle;
+    else below=middle;
+   }
+   requested=pointAt(below);
+  }
+  const collision={};
+  u.position=moveFollowingCharacter(u,requested,this.units,this.bounds,collision);
+  const blocker=collision?.hit?.unit;
+  if(blocker&&dist(requested,u.position)>1e-5){
+   this.onMovementBlocked?.({time:this.time,unit:u.id,blocker:blocker.id,target:target.id,mode:'follow',requested,
+    from,position:u.position,blockerPosition:blocker.position});
+   if(blocker!==target){
+    // MoveBlockedEvent may feed a hostile character to IsMoveBlockTarget after the sweep.
+    this.selectTarget(u,blocker,'movementBlocked');
+    u.blockTarget={id:blocker.id,aggro:u.mostAggroTarget??null};
+   }
+  }
+  u.moving=dist(from,u.position)>1e-5;
+  if(u.followPath?.points[0]===destination&&dist(u.position,destination)<1e-4)u.followPath.points.shift();
+  if(!u.action&&u.moving)u.facing=resolveFacing('auto',destination,from);
+  return true;
+ }
+ moveSpeed(u,dashFlag,actionScale=1) {
+  const {spec,ai}=u.hero;
+  const running=ai?.[dashFlag],capClass=running?'DashSpeedCap':'WalkSpeedCap';
+  let speed=(running?spec.RunSpeed:spec.WalkSpeed)*Math.max(0,actionScale+this.buffValue(u,'SpeedScale','SpeedScale'));
+  for(const {spec,expires} of u.buffs.values()){
+   if(expires<=this.time||spec.ClassName!==capClass)continue;
+   const cap=spec[capClass];
+   if(cap>=0)speed=Math.min(speed,cap);
+  }
+  return speed;
+ }
+ reposition(u,dt,scale=1){
+  const ai=u.hero.ai;
+  const risk=this.riskMap.riskAt(u.team,u.position),trigger=ai?.RepositionStartRisk??40,satisfy=ai?.RepositionSatisfyRisk??10;
+  if(risk<=satisfy)u.reposition=null;
+  if(!u.reposition&&risk>=trigger&&this.time>=(u.repositionReady??0)){
+   const min=ai?.RepositionMinDelay??0,max=ai?.RepositionMaxDelay??.2;
+   u.reposition={start:this.time+min+(max-min)*this.rng.nextFloat(),goal:null};
+  }
+  if(!u.reposition||this.time<u.reposition.start)return false;
+  u.reposition.goal??=this.riskMap.nextPosition(u,this.units,this.bounds,ai?.RepositionSearchDepth??7,satisfy);
+  const goal=u.reposition.goal,from=u.position;
+  if(goal){
+   const drive=normalize(relative(goal,from));
+   const step=Math.min(dist(from,goal),dt*this.moveSpeed(u,'RepositionDash',scale));
+   u.position=moveCharacter(u,from.map((value,axis)=>value+drive[axis]*step),this.units,this.bounds);
+   u.moving=dist(from,u.position)>1e-5;
+   if(u.moving){if(!u.action)u.facing=resolveFacing('auto',goal,from);return true;}
+  }
+  u.reposition=null;u.repositionReady=this.time+(ai?.RepositionCooltime??1);
+  return false;
+ }
+ isPersistentAttack(u){return u.attackWindow>this.time||(u.attackWindow>0&&u.action?.kind==='basic');}
+ stopFleeing(u){
+  if(!u.fleePhase)return;
+  this.fleePool.push(u.fleePhase);
+  u.fleePhase=null;
+  u.fleeUntil=0;
+ }
+ fleeCloseTarget(u,target,dt,scale=1){
+  const ai=u.hero.ai,duration=ai?.FleeingDuration??0;
+  if(!duration||!this.isPersistentAttack(u))return false;
+  const from=u.position;
+  const speed=this.moveSpeed(u,null,scale);
+  if(!(u.fleeUntil>this.time)){
+   if(u.followPath||boundsDistance(from,target.position)>=(ai.MinTargetDistance??0))return false;
+   // Late update transitions out of idle. The new substate first moves on the following update.
+   u.fleeUntil=this.time+duration+1e-8;
+   // AIFleeingSubStateNew reuses its direction and redirection timer through the state pool.
+   u.fleePhase=this.fleePool.pop()??{elapsed:0,direction:null};
+   this.emit('evade',{unit:u.id,target:target.id,duration});
+   return true;
+  }
+  const phase=u.fleePhase;
+  phase.elapsed=Math.fround(phase.elapsed+dt);
+  if(phase.elapsed>1.5){
+   phase.direction=selectFleeDirection(u,target,this.moveSpeed(u,null)*1.5+.1,this.units,this.bounds);
+   phase.elapsed=0;
+  }
+  if(!phase.direction||!phase.direction[0]&&!phase.direction[2]){u.moving=false;return true;}
+  const step=speed*dt;
+  const goal=from.map((value,axis)=>value+phase.direction[axis]*step);
+  u.position=moveCharacter(u,goal,this.units,this.bounds);
+  u.moving=dist(from,u.position)>1e-5;
+  if(u.moving&&!u.action)u.facing=resolveFacing('auto',goal,from);
+  return true;
+ }
+ tick(dt){
+  if(this.state!=='running')return;this.time+=dt;
+  for(const u of this.units){
+   if(u.fleePhase&&(u.fleeUntil<=this.time||!canAct(u,this.time)||!this.isPersistentAttack(u)))this.stopFleeing(u);
+   const action=u.action;
+   if(u.hp>0&&action?.module.sampleAim&&this.time-dt<action.start+action.module.aimUntil)action.module.sampleAim();
+  }
+  while(this.pending[0]?.at<=this.time+1e-8){const e=this.pending.shift();e.fn();}
+  this.riskMap.updatePositions(this.units);
+  for(const graph of this.activeGraphs){
+   const frame=Math.floor((this.time-graph.start)*60+1e-6);
+   while(graph.frame<frame){
+    graph.frame++;
+    if(graph.u.hp<=0||graph.runner.next().done){this.activeGraphs.delete(graph);break;}
+   }
+  }
+  for(const u of this.units)if(u.hp>0)tickPoisonAilment(this,u);
+  for(const u of this.units){
+   if(u.hp<=0)continue;
+   pruneEquipmentShield(u,this.time);
+   for(const[k,b]of u.buffs)if(b.expires<=this.time)u.buffs.delete(k);
+   if(u.hero.key==='forestelf')tickForestElfOption(this,u);
+   if(u.roleRechargeAt!=null&&this.time+1e-9>=u.roleRechargeAt){
+    const role=this.roleAction(u);
+    u.roleUses=Math.min(role.UseCount,u.roleUses+1);
+    if(u.roleUses<role.UseCount)u.roleRechargeAt+=role.CoolTime;
+    else u.roleRechargeAt=null;
+   }
+   this.refreshCwp(u);
+   if(u.ailment?.until<=this.time)u.ailment=null;
+   u.moving=false;
+   if(u.action){
+    const a=u.action,elapsed=this.time-a.start,path=a.runtimeDash?null:a.module.actor.graphPath,dash=a.dash;
+    const p=path?sampleGraphPath(path,Math.min(elapsed,a.module.actor.end)):[0,0,0];
+    const base=[a.origin[0]+p[0],0,a.origin[2]+p[2]];
+    u.position=moveCharacter(u,[base[0]+a.motion[0],0,base[2]+a.motion[2]],this.units,this.bounds);
+    if(dash?.distance>0&&elapsed>=dash.delay&&elapsed-dt<dash.delay+dash.duration){
+     a.passCharacterCollision=dash.passCharacters;
+     const progress=Math.max(0,Math.min(1,(elapsed-dash.delay)/dash.duration));
+     const distance=dash.distance*(1-(1-progress)**2);
+     // ShortDashState integrates the current speed and keeps the prior integral after impact.
+     const step=distance-(dash.integratedDistance??0);
+     dash.integratedDistance=distance;
+     if(step>0){
+      const collision={},from=u.position,[dx,,dz]=dash.direction;
+      u.position=advanceShortDash(u,dash,step,this.units,this.bounds,collision);
+      const blocker=collision.hit?.unit;
+      if(blocker&&collision.hit.time<1)this.onMovementBlocked?.({time:this.time,unit:u.id,blocker:blocker.id,
+       target:a.targetId,mode:'shortDash',from,requested:[from[0]+dx*step,from[1],from[2]+dz*step],
+       position:u.position,blockerPosition:blocker.position});
+     }
+     a.passCharacterCollision=false;
+    }
+    if(this.time+1e-9<a.end){
+     const target=this.get(u.targetId)??this.get(a.targetId);
+     if(a.kind==='basic'&&u.hero.ai?.IsMovingAttack&&!a.controlsMovement&&target?.hp>0&&this.time>=u.stunUntil&&!(this.manual&&u.team===0)){
+      const scale=a.source.SpeedScale??1;
+      if(!this.reposition(u,dt,scale)&&!this.fleeCloseTarget(u,target,dt,scale))this.moveForRange(u,target,dt,scale);
+     }
+     a.motion=[u.position[0]-base[0],0,u.position[2]-base[2]];
+     continue;
+    }
+    u.action=null;
+    const persistentShot=a.kind==='basic'&&u.attackWindow>this.time;
+    if(!persistentShot)u.refreshTarget=true;
+   this.enterTargetIdle(u);
+    u.readyAt=this.time+(persistentShot?0:u.hero.ai?.WaitingAttackTime||0);
+   }
+  }
+  this.trySupportActions();
+  for(const u of this.units){
+   if(!canAct(u,this.time))continue;
+   if(this.manual&&u.team===0)continue;
+   if(u.action){
+    // PersistenState.CheckAttackingException resets the current basic attack
+    // as soon as GetSuperBattleAction can provide the leader's weapon skill.
+    if(u.leader&&u.action.kind==='basic'&&usesPersistentAttackState(u)&&this.time+1e-9>=u.cooldowns.cwp&&!this.hasSilence(u)){
+     const locked=this.get(u.targetId);
+     this.perform(u,'cwp',false,locked?.hp>0?locked:null);
+    }
+    continue;
+   }
+   const persistent=u.attackWindow>this.time;
+   const repositioning=this.reposition(u,dt);
+   if(repositioning&&!persistent)continue;
+   const target=this.target(u);if(!target)continue;
+   if(this.time<u.readyAt){
+    if(!repositioning&&u.hero.ai?.IsMovingAttack&&!this.fleeCloseTarget(u,target,dt))this.moveForRange(u,target,dt);
+    continue;
+   }
+   if(u.hero.key==='gnomedoctor'&&this.time>=u.cooldowns.role&&this.noelRoleAvailable(u,this.roleAction(u))){this.perform(u,'role',false,target);continue;}
+   if(u.hero.key!=='gnomedoctor'&&this.roleAction(u)&&this.time>=u.cooldowns.role&&this.perform(u,'role',false,target))continue;
+   if(u.leader&&this.time+1e-9>=u.cooldowns.cwp&&!this.hasSilence(u)&&this.perform(u,'cwp',false,target))continue;
+   if(u.stamina<=0&&!this.dabinExtraRound(u)){const basic=this.actionBy(u,'basic'),duration=basic.ActionDuration;u.stamina=u.staminaMax;u.attackWindow=0;u.readyAt=this.time+Math.max(0,this.roster.battleConstants.staminaBreakTime-duration)+u.staminaMax/this.roster.battleConstants.staminaRefillPerSecond;this.emit('reload',{unit:u.id});continue;}
+   const attackWhileFollowing=!persistent&&(usesPersistentAttackState(u)||usesChargeState(u));
+   if(attackWhileFollowing&&this.perform(u,'basic',false,target))continue;
+   // Native melee and support trigger states test regular actions during normal follow.
+   const regularAttackWhileFollowing=usesMeleeTriggerState(u)&&!this.actionBy(u,'basic')?.GraphName;
+   if(regularAttackWhileFollowing){
+    const blockers=u.hero.ai.IsPenetrating?[]:this.enemies(u).filter(enemy=>enemy!==target);
+    if((boundsDistance(u.position,target.position)<=.01||hasClearMovement(u,u.position,target.position,blockers,this.bounds))&&this.perform(u,'basic',false,target)){
+     u.followPath=null;
+     continue;
+    }
+   }
+   // Native GraphStaminaBattleAction is updated independently of the AI movement substate.
+   const moving=repositioning||this.fleeCloseTarget(u,target,dt)||this.moveForRange(u,target,dt);
+   if(attackWhileFollowing||regularAttackWhileFollowing||moving&&!persistent)continue;
+   this.perform(u,'basic',false,this.get(u.targetId)??target);
+  }
+  const alive=[0,1].map(t=>this.units.some(u=>u.team===t&&u.hp>0));
+  for(const u of this.units)if(u.hp>0)this.expireAggro(u);
+  if(!alive[0]||!alive[1]||this.time>=this.duration)this.finish();
+ }
+ finish(){
+  const health=[0,1].map(team=>{
+   const party=this.units.filter(u=>u.team===team);
+   return party.reduce((total,u)=>total+u.hp,0)/party.reduce((total,u)=>total+u.maxHp,0);
+  });
+  this.winner=health[0]>health[1]?0:1;
+  this.winnerHpRatio=health[this.winner];
+  this.state='finished';
+  this.pending.length=0;
+  this.activeGraphs.clear();
+  for(const u of this.units)if(u.hp>0){
+   this.cure(u);
+   u.moving=false;
+   u.action=null;
+  }
+  this.emit('finish',{winner:this.winner});
+ }
+ hasSilence(u){return [...u.buffs.values()].some(b=>b.expires>this.time&&b.spec.ClassName==='SilenceWeaponSkill');}
+ clip(p){return [Math.max(this.bounds.minX,Math.min(this.bounds.maxX,p[0])),0,Math.max(this.bounds.minZ,Math.min(this.bounds.maxZ,p[2]))];}
+}
+export {ailmentNames};

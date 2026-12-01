@@ -303,9 +303,10 @@ function rotationOf(node){
 }
 
 export class FxRuntime {
-  constructor(canvas,{renderer=null}={}) {
+  constructor(canvas,{renderer=null,manageRenderer=true}={}) {
     this.renderer=renderer||new THREE.WebGLRenderer({canvas,antialias:true,alpha:true});
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio,2));this.renderer.setClearColor(0,0);
+    this.manageRenderer=manageRenderer;
+    if(manageRenderer){this.renderer.setPixelRatio(Math.min(devicePixelRatio,2));this.renderer.setClearColor(0,0);}
     this.scene=new THREE.Scene();this.camera=new THREE.OrthographicCamera(-8,8,8,-8,.01,100);
     this.screenScene=new THREE.Scene();this.screenCamera=new THREE.OrthographicCamera(-4.6,4.6,4.6,-4.6,.01,100);
     this.screenCamera.position.z=10;this.screenCamera.lookAt(0,0,0);
@@ -347,7 +348,7 @@ export class FxRuntime {
     for(const m of (Array.isArray(this.grid.material)?this.grid.material:[this.grid.material]))m.dispose();
     this.renderer.dispose();this.renderer.forceContextLoss();
   }
-  async load(index,resolveUrl,{effect=null,loadImage=null}={}) {
+  async load(index,resolveUrl,{effect=null,loadImage=null,textureConcurrency=Infinity}={}) {
     if(effect){
       // Follow references through sprite records, including animation frames and masks.
       const textureKeys=new Set(),meshKeys=new Set(),visited=new Set();
@@ -357,19 +358,26 @@ export class FxRuntime {
     if((effect?(Array.isArray(effect)?effect:[effect]):index.effects).some(e=>e.skeletons?.length))await ensureEffectSkeletonRuntime();
     const loaded={}, generation=(this.loadGeneration||0)+1;this.loadGeneration=generation;
     try {
-      await Promise.all(Object.entries(index.textures).map(async([key,t])=>{
+      const entries=Object.entries(index.textures),batchSize=Math.max(1,textureConcurrency);
+      const loadTexture=async([key,t])=>{
         const tex=loadImage?new THREE.Texture(await loadImage(resolveUrl(t.url))):await new THREE.TextureLoader().loadAsync(resolveUrl(t.url));
         if(loadImage)tex.needsUpdate=true;
         tex.colorSpace=index.colorSpace==='linear'?THREE.SRGBColorSpace:THREE.NoColorSpace;
         const wrap=mode=>mode===0?THREE.RepeatWrapping:mode===2?THREE.MirroredRepeatWrapping:THREE.ClampToEdgeWrapping;
         tex.wrapS=wrap(t.wrapU??(t.repeat?0:1));tex.wrapT=wrap(t.wrapV??(t.repeat?0:1));
         tex.minFilter=tex.magFilter=t.filterMode>0?THREE.LinearFilter:THREE.NearestFilter;tex.generateMipmaps=false;loaded[key]=tex;
-      }));
+      };
+      for(let i=0;i<entries.length;i+=batchSize){
+        const results=await Promise.allSettled(entries.slice(i,i+batchSize).map(loadTexture));
+        const failed=results.find(result=>result.status==='rejected');
+        if(failed)throw failed.reason;
+        if(generation!==this.loadGeneration)break;
+      }
     }catch(e){Object.values(loaded).forEach(t=>t.dispose());throw e;}
     if(generation!==this.loadGeneration){Object.values(loaded).forEach(t=>t.dispose());return;}
     this.clear();Object.values(this.textures).forEach(t=>t.dispose());Object.values(this.geometries).forEach(g=>g.dispose());
     this.index=index;this.textures=loaded;this.geometries=Object.fromEntries(Object.entries(index.meshes).map(([k,v])=>[k,geometry(v)]));
-    this.cameraConfig={...this.cameraConfig,...index.camera};this.camera.near=this.cameraConfig.near;this.camera.far=this.cameraConfig.far;this.setView(this.topView);this.resize();
+    this.cameraConfig={...this.cameraConfig,...index.camera};this.camera.near=this.cameraConfig.near;this.camera.far=this.cameraConfig.far;this.setView(this.topView);if(this.manageRenderer)this.resize();
     const white=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1);white.needsUpdate=true;this.textures.white=white;
   }
   build(effect,seed=12345) {
@@ -806,7 +814,7 @@ export class FxRuntime {
     const pitch=(top?89.999:this.cameraConfig.pitchDeg)*Math.PI/180,distance=this.cameraConfig.distance;
     // Unity eye is (0, d*sin(pitch), -d*cos(pitch)); the scene's Z reflection maps it to +Z here.
     const center=this.viewCenter||new THREE.Vector3();this.camera.position.set(0,distance*Math.sin(pitch),distance*Math.cos(pitch)).add(center);this.camera.lookAt(center);
-    if(this.viewSize)this.resize();
+    if(this.viewSize&&this.manageRenderer)this.resize();
   }
   resetUnitySize() {this.viewSize=this.cameraConfig.orthographicSize*2;this.zoom=1;this.resize();}
   fitView() {this.viewSize=this.fitViewSize||16;this.zoom=1;this.resize();}

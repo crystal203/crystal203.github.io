@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GTColo · 竞技场</title><link rel="stylesheet" href="style.css">
+<script defer src="/gtlibrary/core/delivery-config.js"></script><script defer src="/gtlibrary/core/delivery.js"></script><script defer src="/gtlibrary/core/resources.js"></script><script defer src="/gtlibrary/core/map-catalog.js"></script><script type="module" src="app.js"></script></head>
+<body><main id="app">
+ <header><div class="brand">GT<span>COLO</span><small>竞技场</small></div><div class="match-clock"><span id="phase">布阵</span></div><div class="top-controls"><select id="graphics-mode" aria-label="特效级别" disabled><option value="full">全特效</option><option value="no-effects">无特效</option><option value="portrait">圆框头像</option></select><button id="batch-open" disabled>批量模拟</button><button id="details">角色能力</button><button id="aggro-toggle" type="button" aria-controls="aggro-panel" aria-expanded="false" disabled>仇恨</button><button id="log-toggle">战斗记录</button></div></header>
+ <section id="arena" aria-label="竞技场">
+  <div id="world"></div><div id="unit-hud"></div>
+  <div id="battle-hud" aria-label="对局血量与时间" hidden>
+   <section class="party-vitals" data-team="0"><div class="party-health" role="progressbar" aria-label="我方队伍生命" aria-valuemin="0" aria-valuemax="100"><i class="party-fill"></i><span class="party-percent">100%</span></div><span class="party-name">我方</span><div class="party-chain" hidden><canvas width="61" height="71" aria-hidden="true"></canvas><span></span></div></section>
+   <strong id="clock" class="party-clock">02:00</strong>
+   <section class="party-vitals" data-team="1"><div class="party-health" role="progressbar" aria-label="敌方队伍生命" aria-valuemin="0" aria-valuemax="100"><i class="party-fill"></i><span class="party-percent">100%</span></div><span class="party-name">敌方</span><div class="party-chain" hidden><canvas width="61" height="71" aria-hidden="true"></canvas><span></span></div></section>
+  </div>
+  <svg id="formation-targeting" aria-hidden="true"></svg><div id="formation-board" aria-label="战场站位" hidden></div><aside id="aggro-panel" aria-label="对战仇恨" hidden><strong></strong><table><thead><tr><th scope="col">目标</th><th scope="col">仇恨</th><th scope="col">状态</th></tr></thead><tbody></tbody></table></aside><div id="loading"><strong>正在读取原生资源</strong><span id="progress">准备角色与竞技场…</span></div><div id="result" hidden><strong id="result-text"></strong><button id="again">重新布阵</button></div><div id="hint">点击或拖动队员到同侧格位，落到已占格会交换站位。</div>
+ </section>
+ <section id="formation-controls" aria-label="布阵操作" hidden><button id="pick-hero" disabled>更换角色</button><button id="order-earlier">前移一位</button><button id="order-later">后移一位</button><button id="equipment" disabled>角色配装</button><button id="auto-equip" disabled>一键配装</button><button id="account-bonuses" disabled>赛前加成</button><button id="team-presets" type="button" disabled>队伍预设</button><label class="hero-option" hidden><input id="beth-dark-ball" type="checkbox" checked>贝丝六星 · 黑暗球</label></section>
+ <footer><section id="blue-team" class="team-panel"></section><div class="match-controls"><button id="start" class="primary" disabled>开始对战</button><div><button id="pause" disabled>暂停</button><button id="reset" disabled>重置</button><select id="speed" aria-label="播放速度"><option value="1">1 倍速</option><option value=".5">0.5 倍速</option><option value="2">2 倍速</option></select></div><label class="seed-choice"><input id="random-seed" type="checkbox" disabled>随机种子</label></div><section id="red-team" class="team-panel"></section></footer>
+ <aside id="log" hidden><div><strong>战斗记录</strong><button id="export">导出记录</button></div><ol id="events"></ol></aside>
+ <dialog id="character-dialog"><button id="close-dialog" class="close">关闭</button><div id="character-content"></div></dialog>
+ <dialog id="batch-dialog" aria-labelledby="batch-title">
+  <div class="batch-heading"><h2 id="batch-title">蒙特卡洛模拟</h2><button type="button" data-close>关闭</button></div>
+  <form class="batch-form">
+   <label for="batch-count">模拟局数</label><input id="batch-count" name="count" type="number" min="1" step="1" value="100" required>
+   <button type="submit" class="primary">开始模拟</button><button type="button" data-stop disabled>停止</button>
+   <label class="batch-tolerance-switch"><input id="batch-use-tolerances" name="useTolerances" type="checkbox" aria-controls="batch-tolerances">模拟公差</label>
+   <fieldset id="batch-tolerances" class="batch-tolerances" disabled hidden>
+    <legend>倍率范围（%）</legend>
+    <div class="batch-tolerance-fields">
+     <div class="batch-tolerance-columns" aria-hidden="true"><span>下限 %</span><span>上限 %</span></div>
+    </div>
+    <template id="batch-tolerance-row">
+     <span class="batch-tolerance-label"></span>
+     <div class="batch-range">
+      <div class="batch-range-track" aria-hidden="true"></div>
+      <input type="range" max="200" step="1" value="100">
+      <input type="range" max="200" step="1" value="100">
+     </div>
+     <input type="number" step="1" value="100" required>
+     <input type="number" step="1" value="100" required>
+    </template>
+    <p class="batch-tolerance-help">100% 为基准。每局独立抽取各项倍率，端点相同则固定。</p>
+    <p class="batch-tolerance-help">嘲讽强度调整对应队伍坦克的技能追加仇恨。练度同向调整敌方攻击、生命与防御。性能高于 100% 时敌方攻击提高、生命与防御下降，低于 100% 时相反。</p>
+    <p class="batch-tolerance-error" data-tolerance-error role="alert" hidden></p>
+   </fieldset>
+  </form>
+  <p class="batch-note">使用开跑时的布阵、配装与赛前加成。双方由 AI 控制，关闭此窗口后继续运行。</p>
+  <section class="batch-results" data-results hidden>
+   <div class="batch-progress"><strong data-status role="status"></strong><span data-field="count"></span></div>
+   <progress aria-label="已完成对局"></progress>
+   <p class="batch-tolerance-summary" data-tolerance-summary hidden></p>
+   <dl class="batch-stats">
+    <div><dt>我方胜率</dt><dd data-field="blue"></dd></div><div><dt>敌方胜率</dt><dd data-field="red"></dd></div>
+    <div><dt>平局</dt><dd data-field="draws"></dd></div><div><dt>实际用时</dt><dd data-field="time"></dd></div>
+    <div><dt>吞吐量</dt><dd data-field="speed"></dd></div><div><dt>并行 Worker</dt><dd data-field="workers"></dd></div>
+   </dl>
+   <figure class="batch-hp" data-hp-chart hidden aria-labelledby="batch-hp-title">
+    <figcaption class="batch-hp-caption"><strong id="batch-hp-title">胜方剩余生命分布</strong><span class="batch-hp-legend"><span>我方胜</span><span>敌方胜</span></span></figcaption>
+    <div class="batch-hp-axis">局数</div>
+    <div class="batch-hp-plot">
+     <div class="batch-hp-ticks" aria-hidden="true"><span data-hp-max></span><span data-hp-mid></span><span>0</span></div>
+     <ol class="batch-hp-bins" data-hp-bins aria-label="各剩余生命区间的对局数"></ol>
+    </div>
+    <div class="batch-hp-axis batch-hp-axis-x">胜方剩余生命比例（%）</div>
+   </figure>
+   <button type="button" data-download disabled>导出报告</button>
+  </section>
+  <details class="batch-history" hidden><summary>本机效率记录</summary>
+   <table><thead><tr><th scope="col">开始时间</th><th scope="col">状态</th><th scope="col">局数</th><th scope="col">我方胜率</th><th scope="col">用时</th><th scope="col">吞吐量</th></tr></thead><tbody></tbody></table>
+  </details>
+ </dialog>
+ <dialog id="equipment-dialog" aria-labelledby="gear-title"><header class="gear-heading"><h2 id="gear-title">角色配装</h2><button id="close-equipment" type="button">取消</button></header><div class="gear-body"></div></dialog>
+ <dialog id="account-dialog" aria-labelledby="account-title">
+  <form>
+   <h2 id="account-title">赛前加成</h2>
+   <label for="account-team">设置队伍</label> <select id="account-team"><option value="0">我方</option><option value="1">敌方</option></select>
+   <div id="account-fields"></div>
+   <div class="account-actions"><button id="account-defaults" type="button">恢复本队 OfflineServer 默认值</button><button id="account-cancel" type="button">取消</button><button type="submit" class="primary">应用</button></div>
+  </form>
+ </dialog>
+ <dialog id="hero-picker" aria-labelledby="hero-picker-title">
+  <header class="gear-heading"><h2 id="hero-picker-title">更换角色</h2><button id="close-picker" type="button">关闭</button></header>
+  <div id="hero-filters" class="hero-picker-toolbar">
+   <label>属性 <select id="hero-element"><option value="">全部</option></select></label>
+   <label>职业 <select id="hero-job"><option value="">全部</option></select></label>
+   <button id="hero-order-edit" type="button">调整默认顺序</button>
+  </div>
+  <div id="hero-order-controls" class="hero-picker-toolbar" hidden>
+   <button id="hero-order-done" type="button">返回选角</button><button id="hero-order-reset" type="button">恢复默认顺序</button>
+  </div>
+  <ol id="hero-order-list" hidden></ol>
+  <div id="hero-choices"></div><p id="hero-empty" role="status" hidden>没有符合筛选条件的角色。</p>
+ </dialog>
+ <dialog id="team-preset-dialog" aria-labelledby="team-preset-title">
+  <div class="preset-heading"><h2 id="team-preset-title">队伍预设</h2><button type="button" data-preset-close>关闭</button></div>
+  <div class="preset-fields">
+   <label>操作阵营<select data-preset-team><option value="0">我方</option><option value="1">敌方</option></select></label>
+   <label>已保存预设<select data-preset-list></select></label>
+   <label>预设名称<input data-preset-name placeholder="输入名称"></label>
+  </div>
+  <ol class="preset-preview" data-preset-preview aria-label="预设队员、站位与配装"></ol>
+  <div class="preset-actions">
+   <button type="button" data-preset-apply class="primary">载入预设</button>
+   <button type="button" data-preset-save>保存为新预设</button>
+   <button type="button" data-preset-rename>重命名</button>
+   <button type="button" data-preset-replace>用当前队伍更新</button>
+   <button type="button" data-preset-delete>删除预设</button>
+  </div>
+  <div class="preset-actions preset-files">
+   <label>导入 JSON<input type="file" data-preset-file accept=".json,application/json"></label>
+   <button type="button" data-preset-export>导出 JSON</button>
+  </div>
+  <p data-preset-status class="preset-status" role="status"></p>
+ </dialog>
+ <div id="toast" role="status"></div>
+</main></body></html>
