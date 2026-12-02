@@ -14,10 +14,10 @@ export function pointToCharacterXZ(point,position){
   Math.max(0,Math.abs(point[2]-position[2])-characterSize[2]/2));
 }
 
-function contact(start, motion, center, extents=characterSize) {
+function contact(start, motion, center, extents=characterSize, axisStep=2) {
  let entry = -Infinity;
  let exit = Infinity;
- for (let k = 0; k <= 2; k += 2) {
+ for (let k = 0; k <= 2; k += axisStep) {
   const low = center[k] - extents[k];
   const high = center[k] + extents[k];
   if (Math.abs(motion[k]) < 1e-8) {
@@ -250,24 +250,47 @@ export function selectFleeDirection(unit,target,probe,units,bounds){
  return best;
 }
 
-export function projectileContact(start, end, targets, shape, walls) {
+export function projectileContact(start, end, targets, shape, walls, direction, seen) {
  const motion = end.map((value,axis)=>value-start[axis]);
- const width=shape.HitBoxWidth??0;
+ // Oak.Projectile.GetSize uses width/depth on the ground plane and a .25
+ // vertical size. CreateBounds projects the directional rectangle onto X/Z.
+ const sized=shape.HitBoxWidth>0&&shape.HitBoxHeight>0,p2w=shape.P2w??1;
+ const width=direction?(sized?shape.HitBoxWidth*p2w:.1):(shape.HitBoxWidth??0);
+ const depth=direction?(sized?shape.HitBoxHeight*p2w:.1):width;
+ const length=direction&&shape.Directional?Math.hypot(direction[0],direction[2]):0;
+ const x=length?(width*Math.abs(direction[2])+depth*Math.abs(direction[0]))/length:width;
+ const z=length?(width*Math.abs(direction[0])+depth*Math.abs(direction[2]))/length:depth;
  let earliest = null;
  for (const wall of walls || []) {
-  const extents=[wall.extents[0]+(width-characterSize[0])/2,0,wall.extents[2]+(width-characterSize[2])/2];
+  if(seen?.has(wall))continue;
+  const extents=[wall.extents[0]+(x-characterSize[0])/2,0,wall.extents[2]+(z-characterSize[2])/2];
   const hit=contact(start,motion,wall.center,extents);
-  if (hit&&(!earliest||hit.time<earliest.time)) earliest={time:hit.time,target:null};
+  if (hit&&(!earliest||hit.time<earliest.time)) earliest={time:hit.time,target:null,wall};
  }
- const extents=[(characterSize[0]+width)/2,0,(characterSize[2]+width)/2];
- const height=(characterSize[1]+(shape.HitBoxHeight??width))/2;
+ const extents=[(characterSize[0]+x)/2,(characterSize[1]+(direction ? .25 : 0))/2,(characterSize[2]+z)/2];
  for (const target of targets) {
-  if (!target.position) continue;
-  const hit=contact(start,motion,target.position,extents);
-  const hitHeight=start[1]+motion[1]*(hit?.time??0);
-  if (hit&&Math.abs(hitHeight-target.position[1]-.375)<=height&&(!earliest||hit.time<earliest.time)) earliest={time:hit.time,target};
+  if (!target.position||target.absent||target.hp<=0||seen?.has(target.id))continue;
+  const [tx,ty,tz]=target.position;
+  const hit=contact(start,motion,[tx,ty+characterSize[1]/2,tz],extents,1);
+  if(hit&&(!earliest||hit.time<earliest.time))earliest={time:hit.time,target};
  }
  return earliest;
+}
+
+export function sweepProjectile(start,end,targets,walls,spec,direction,seen,onContact){
+ const type=(spec.PenetrateType??'None').toLowerCase();
+ while(true){
+  const hit=projectileContact(start,end,targets,spec,walls,direction,seen);
+  if(!hit)return null;
+  const point=start.map((value,axis)=>value+(end[axis]-value)*hit.time);
+  seen.add(hit.target?.id??hit.wall);
+  const stop=onContact(hit.target,point,hit.time);
+  const pierces=type==='all'||type==='enemy'&&!!hit.target;
+  if(!pierces&&stop)return {point,target:hit.target,time:hit.time};
+  // The default branch returns the callback result immediately. Custom,
+  // Enemy and All can inspect further candidates in the same update.
+  if(!pierces&&type!=='custom')return null;
+ }
 }
 
 export function overlapsArea(position,center,{direction=[1,0,0],radius,angle,length,width,fromCenter=false}){
@@ -292,6 +315,38 @@ export function overlapsArea(position,center,{direction=[1,0,0],radius,angle,len
  return Math.abs(along-centerOffset)<=halfLength+alongPad&&Math.abs(across)<=width/2+acrossPad&&
   Math.abs(cx)<=sideX+Math.abs(dx)*halfLength+Math.abs(dz)*width/2&&
   Math.abs(cz)<=sideZ+Math.abs(dz)*halfLength+Math.abs(dx)*width/2;
+}
+
+export function overlapsGraphArea(position,center,shape,direction,size){
+ const {type,Radius:radius=2,Height:height=0,InnerRadius:hole=0,Angle:angle=360}=shape;
+ const bottom=position[1],top=bottom+characterSize[1];
+ const vertical=type==='RotatableCube'?size[1]:height;
+ const middle=shape.IsCenterToBottom?center[1]+vertical/2:center[1];
+ if(type==='Sphere')return Math.hypot(pointToCharacterXZ(center,position),Math.max(0,bottom-center[1],center[1]-top))<=radius;
+ if(bottom>middle+vertical/2||top<middle-vertical/2)return false;
+ if(type==='RotatableCube')return overlapsArea(position,center,{direction,length:size[0],width:size[2],fromCenter:shape.IsCenterToSide});
+ const dx=position[0]-center[0],dz=position[2]-center[2];
+ if(pointToCharacterXZ(center,position)>radius||hole>0&&Math.hypot(dx,dz)<hole)return false;
+ if(type!=='Pie'||angle>=360)return true;
+
+ const halfX=characterSize[0]/2,halfZ=characterSize[2]/2,halfAngle=angle*Math.PI/360;
+ const cosine=Math.cos(halfAngle),sine=Math.sin(halfAngle),[forwardX,,forwardZ]=direction;
+ const facingLength=Math.hypot(forwardX,forwardZ);
+ if(!facingLength)return false;
+ const fx=forwardX/facingLength,fz=forwardZ/facingLength;
+ const contains=(x,z)=>{
+  const gap=Math.hypot(x,z);
+  return gap<=radius&&(fx*x+fz*z)>=gap*cosine-1e-9;
+ };
+ const nearX=Math.sign(dx)*Math.max(0,Math.abs(dx)-halfX);
+ const nearZ=Math.sign(dz)*Math.max(0,Math.abs(dz)-halfZ);
+ if(contains(nearX,nearZ))return true;
+ for(const x of [dx-halfX,dx+halfX])for(const z of [dz-halfZ,dz+halfZ])if(contains(x,z))return true;
+ for(const sign of [-1,1]){
+  const ray=[(fx*cosine-fz*sine*sign)*radius,0,(fz*cosine+fx*sine*sign)*radius];
+  if(contact(center,ray,position,[halfX,0,halfZ]))return true;
+ }
+ return false;
 }
 
 export function readArenaWalls(arrays) {

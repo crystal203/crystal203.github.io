@@ -3,9 +3,9 @@ import {effectLookup} from '/gtlibrary/gtfx/effect-lookup.js';
 import {nativeVectorAngle,createGraphMirages} from '/gtlibrary/gtfx/graph-native-extensions.js';
 import {graphEase} from '/gtlibrary/gtfx/graph-preview-helpers.js';
 import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
-import {createHomingTrajectory} from '/gtlibrary/gtfx/native-projectile.js';
+import {createHomingTrajectory,stepHomingProjectile} from '/gtlibrary/gtfx/native-projectile.js';
 import {targetPositions,aimDirection} from '/gtlibrary/gtfx/targeting.js';
-import {boundsDistance} from './movement.js';
+import {boundsDistance,overlapsGraphArea,sweepProjectile} from './movement.js';
 // Bounded interpreter for exported CharacterTool/VisualScripting action graphs.
 // Node types and ports define behavior; graph/actor names are only resource keys.
 const unwrap=v=>v&&typeof v==='object'&&'$content' in v?unwrap(v.$content):Array.isArray(v)?v.map(unwrap):v;
@@ -13,6 +13,12 @@ const vector=v=>Array.isArray(v)?v:[v?.x||0,v?.y||0,v?.z||0];
 const add=(a,b,k=1)=>a.map((v,i)=>v+b[i]*k);
 const length=v=>Math.hypot(...v);
 const copy=v=>structuredClone(v);
+// These object-pool prefabs declare ProjectileClassName 17 (HighAngleProjectile).
+const highAngleProjectilePresets=new Set([
+ 'fx_m_gnome_doctor_proj','fx_m_gnome_doctor_myth_proj',
+ 'fx_m_gnome_doctor_proj_enhance','fx_m_gnome_doctor_myth_proj_enhance',
+ 'fx_m_summer_rie_role_proj','fx_m_summer_rie_myth_role_proj',
+]);
 const nodeKinds=new WeakMap(),compiledGraphs=new WeakMap(),effectMaps=new WeakMap(),nativeOptions=new WeakMap();
 function kind(node){
  let type=nodeKinds.get(node);
@@ -93,6 +99,7 @@ export function* runActionGraph(graph,index,options={}){
  const alpha=[],sorting=[],mirageState=createGraphMirages();let alphaValue=1;
  const recent=[],optionCooldowns=new Map(),globalFired=new Set(),pending=[],buffs=new Set(options.activeBuffs||[]),spineSamples=[];
  const live=options.live;
+ const modifierScale=options.modifierScale;
  const syncPositions=()=>{
   if(!live)return;
   owner.position=live.position(owner.combatId)??owner.position;
@@ -158,7 +165,7 @@ export function* runActionGraph(graph,index,options={}){
    case 'ScalarAbsolute':return Math.abs(v('input',v('value',v('a',0))));
    case 'Greater':return v('a')>v('b');
    case 'GetCharacterAttackToDps':return options.attackToDps??1;
-   case 'GetDamageSourceType':return 'Projectile';
+   case 'GetDamageSourceType':return v('SourceType','None');
    case 'GreaterOrEqual':return v('a')>=v('b');
    case 'Equal':return v('a')===v('b');
    case 'And':return v('a')&&v('b');
@@ -185,7 +192,12 @@ export function* runActionGraph(graph,index,options={}){
    case 'GetSpineSkinName':return 'default';
    case 'IsThereStaminaForAction':return stamina>0;
    case 'IsBreakAttack':return options.breakAttack??(stamina<=v('StaminaPerAction',options.action?.StaminaPerAction??0));
-   case 'GetModifierForDiscreteStamina':{const capacity=options.characterStamina??100,cost=v('StaminaPerAction',20),duration=v('AttackDuration',.4),breakModifier=v('StaminaBreakModifier',1.5),shots=Math.round(capacity/cost),total=(shots-1)*duration+Math.max(duration,.5)+capacity/80;return total/(shots+breakModifier-1)*(v('IsBreak',false)?breakModifier:1)/Math.max(1,v('MaxHit',1));}
+   case 'GetModifierForDiscreteStamina':{
+    const capacity=options.characterStamina??100,cost=v('StaminaPerAction',20),duration=v('AttackDuration',.4);
+    const breakModifier=v('StaminaBreakModifier',1.5),shots=Math.round(capacity/cost);
+    const total=(shots-1)*duration+Math.max(duration,.5)+capacity/80;
+    return total/(shots+breakModifier-1)*(v('IsBreak',false)?breakModifier:1)/Math.max(1,v('MaxHit',1))*(modifierScale?.()??1);
+   }
    case 'GetPositionAt':return syncInfo.positions?.[v('Index',0)]||target.position;
    case 'GetIntegerAt':return syncInfo.integers?.[v('Index',0)]||0;
    case 'GetOptionTriggerInfo':return {target:v('Target'),position:v('Position'),integer:v('Integer',0)};
@@ -229,7 +241,10 @@ export function* runActionGraph(graph,index,options={}){
     if(n.member?.targetType==='UnityEngine.Random'&&n.member.name==='Range'){const a=v('%minInclusive',0),b=v('%maxInclusive',v('%maxExclusive',1)),draw=random.nextFloat();return n.member.parameterTypes?.[0]==='System.Int32'?a+Math.min(b-a-1,Math.floor(draw*(b-a))):a+draw*(b-a);}
     break;
    case 'GetHitEffect':case 'GetHitSound':return {node:n};
-   case 'GetModifier':return (v('Modifier',1)+v('ModifierAdd',0)*Math.max(0,(options.skillLevel??1)-1))/Math.max(1,v('MaxHit',1));
+   case 'GetModifier':{
+    const modifier=v('Modifier',1)+v('ModifierAdd',0)*Math.max(0,(options.skillLevel??1)-1);
+    return modifier/Math.max(1,v('MaxHit',1))*(modifierScale?.()??1);
+   }
    case 'GetAilmentInfo':return {kind:v('AilmentType',options.action?.Ailment||options.action?.Connect),gauge:v('IsFullGauge',false)?100:v('Gauge',0)+v('GaugeAdd',0)*Math.max(0,(options.skillLevel??1)-1)};
    case 'GetCharacterDps':return options.characterDps??1;
    case 'GetCharacterMaxHp':return options.characterMaxHp??1;
@@ -295,7 +310,7 @@ export function* runActionGraph(graph,index,options={}){
    case 'GetSummonedEach':for(const summoned of options.summonedMembers||[]){outputs.set(n.$id,{EachFieldObject:summoned});out('Each');}break;
    case 'GetPartyMemberEach':case 'GetStageMemberEach':for(const member of [owner,...allies]){outputs.set(n.$id,{EachFieldObject:member});out('Each');}break;
    case 'CollisionInBattleOnce':for(const t of targets){outputs.set(n.$id,{EachFieldObject:t});out('Each');}break;
-   case 'IsHittableTarget':out(v('Target')?'True':'False');out('Exit');return;
+   case 'IsHittableTarget':{const target=v('Target');out(target&&!target.absent?'True':'False');out('Exit');return;}
    case 'SwitchOnProjectileHit':out('%'+v('Enum'));return;
    case 'PublishSyncAction':{const info=v('TriggerInfo',{}),actionName=v('ActionName',options.action?.Name);
     // A named recipient (e.g. role charge counters) must not re-enter this
@@ -351,17 +366,40 @@ export function* runActionGraph(graph,index,options={}){
     if(c?.active&&!once)c.elapsed+=dt;
     if(c&&(once||c.active&&c.elapsed<=(c.Duration??Infinity)+1e-9)){
      const p=vector(v('Position',bound(owner))),d=vector(v('Direction',direction)),size=vector(c.Size),r=options.targetRadius??.275;
-     for(const candidate of targets){if(candidate.absent)continue;const diff=add(bound(candidate),p,-1),along=diff[0]*d[0]+diff[2]*d[2],across=diff[0]*d[2]-diff[2]*d[0];
-      const inside=(c.type!=='Pie'||(!Math.hypot(along,across)||along/Math.hypot(along,across)>=Math.cos((c.Angle??360)*Math.PI/360)-r/Math.max(.01,Math.hypot(along,across))))&&(c.InnerRadius==null||Math.hypot(along,across)+r>=c.InnerRadius)&&(c.type==='RotatableCube'?Math.abs(across)<=size[2]/2+r&&(c.IsCenterToSide?along>=-r&&along<=size[0]+r:Math.abs(along)<=size[0]/2+r):Math.hypot(diff[0],diff[2])<=(c.Radius??2)+r);
-      const overlap=live&&c.type!=='Pie'&&c.InnerRadius==null?live.overlapsArea(candidate.position,p,c.type==='RotatableCube'?{direction:d,length:size[0],width:size[2],fromCenter:c.IsCenterToSide}:{radius:c.Radius??2}):inside;
-      if(overlap&&(c.hitCounts.get(candidate.id)||0)<(c.MaxHit||1)&&c.elapsed-(c.lastHit.get(candidate.id)??-Infinity)>=(c.DamageTerm??Infinity)-1e-9){c.hits.add(candidate.id);c.hitCounts.set(candidate.id,(c.hitCounts.get(candidate.id)||0)+1);c.lastHit.set(candidate.id,c.elapsed);total++;outputs.set(n.$id,{EachFieldObject:candidate,Total:total});out('Each');}
+     for(const candidate of targets){
+      if(candidate.absent||(c.hitCounts.get(candidate.id)||0)>=(c.MaxHit||1)||c.elapsed-(c.lastHit.get(candidate.id)??-Infinity)<(c.DamageTerm??Infinity)-1e-9)continue;
+      if(live){
+       if(!overlapsGraphArea(candidate.position,p,c,d,size))continue;
+      }else{
+       const diff=add(bound(candidate),p,-1),along=diff[0]*d[0]+diff[2]*d[2],across=diff[0]*d[2]-diff[2]*d[0];
+       const radial=Math.hypot(along,across);
+       if(c.InnerRadius!=null&&radial+r<c.InnerRadius)continue;
+       if(c.type==='Pie'&&radial&&along/radial<Math.cos((c.Angle??360)*Math.PI/360)-r/Math.max(.01,radial))continue;
+       if(c.type==='RotatableCube'){
+        const insideEnds=c.IsCenterToSide?along>=-r&&along<=size[0]+r:Math.abs(along)<=size[0]/2+r;
+        if(!insideEnds||Math.abs(across)>size[2]/2+r)continue;
+       }else if(Math.hypot(diff[0],diff[2])>(c.Radius??2)+r)continue;
+      }
+      c.hits.add(candidate.id);c.hitCounts.set(candidate.id,(c.hitCounts.get(candidate.id)||0)+1);
+      c.lastHit.set(candidate.id,c.elapsed);total++;outputs.set(n.$id,{EachFieldObject:candidate,Total:total});out('Each');
      }
     }
     outputs.set(n.$id,{...outputs.get(n.$id),Total:total});
     if(total>0)out('True');
     out('OnExecute');out('OutputTrigger');return;
    }
-   case 'ApplyDamage':{for(const key of ['HitEffect','EffectInfo']){const hit=v(key);if(hit?.node)effect(hit.node);}events.push({type:k,time:eventTime,node:n.$id,target:v('DamageTarget',target)?.combatId,modifier:v('Modifier',1),damageType:v('DamageType',options.action?.BaseDamageType),ailment:v('AilmentInfo',null),ailmentRatio:v('AilmentRatio',1),forceAilment:v('IsForceAilment',false),stun:v('StunDuration',0),stunFactor:stunFactors[v('StunFactor','None')],forceCritical:v('ForceCritical',false)});break;}
+   case 'ApplyDamage':{
+    for(const key of ['HitEffect','EffectInfo']){const hit=v(key);if(hit?.node)effect(hit.node);}
+    const recipient=v('DamageTarget',target);
+    // ApplyOnlyTarget limits ailment fields while the damage command still hits this recipient.
+    const applyAilment=!v('ApplyOnlyTarget',false)||recipient===target;
+    events.push({type:k,time:eventTime,node:n.$id,target:recipient?.combatId,modifier:v('Modifier',1),
+     damageType:v('DamageType',options.action?.BaseDamageType),damageSourceType:v('DamageSourceType',options.damageSourceType),
+     skipActionScale:!!modifierScale,ailment:applyAilment?v('AilmentInfo',null):null,
+     ailmentRatio:v('AilmentRatio',1),forceAilment:applyAilment&&v('IsForceAilment',false),
+     stun:v('StunDuration',0),stunFactor:stunFactors[v('StunFactor','None')],forceCritical:v('ForceCritical',false)});
+    break;
+   }
    case 'SetActionInactive':break;
    case 'PublishTriggerAction':{const info=v('TriggerInfo',{});pending.push({time:eventTime,run:()=>{syncInfo=info;root('OnDeclareAction');root('OnStartAction');}});break;}
    case 'GetClosestTargetFrom':{
@@ -383,33 +421,53 @@ export function* runActionGraph(graph,index,options={}){
  function shoot(n){
   const info=vars[input(n,'Key')],spec=options.native?.projectiles?.[selected(info,'SpecName')];
   if(!spec)throw Error('Missing graph projectile: '+selected(info,'SpecName'));
-  const at=eventTime,d=vector(input(n,'Direction',direction)),start=add(vector(input(n,'Position',bound(owner))),d,info.Offset||0),life=spec.Lifetime;
-  const trajectory=createHomingTrajectory({position:start,direction:d,speed:spec.Speed,accel:spec.Accel||0,angularSpeed:spec.HomingAngularSpeed||0,target:bound(target)});
+  const at=eventTime,d=vector(input(n,'Direction',direction)),start=add(vector(input(n,'Position',bound(owner))),d,info.Offset||0);
+  // The high-angle class draws an arc, but collision advances along the launch direction.
+  // Its lifetime is capped by the distance to TargetPos sampled at launch.
+  const life=highAngleProjectilePresets.has(spec.PresetName)?
+   Math.min(spec.Lifetime,length(add(vector(input(n,'TargetPos')),start,-1))/spec.Speed):spec.Lifetime;
+  const label=input(n,'Label',0),following=input(n,'TargetToFollow'),handlers=byType.get('ProjectileHit')||[];
+  function report(type,body,position,heading){
+   const previous=checkResult;
+   checkResult=undefined;
+   for(const node of handlers){
+    outputs.set(node.$id,{OnHitType:type,OnHitTarget:body,OnHitPosition:position,HitPosition:position,HitDirection:heading,Label:label,OnHitLabel:label});
+    emit(node.$id,'Trigger');
+   }
+   const stop=checkResult??!!body;
+   checkResult=previous;
+   return stop;
+  }
   if(live){
-   const label=input(n,'Label',0),hitTargets=new Set();
-   let previous=start;
-   const step=elapsed=>{
-    const next=trajectory(elapsed);
-    const hit=live.projectileContact(previous,next,targets.filter(t=>!t.absent&&!hitTargets.has(t)),spec);
-    const endTime=eventTime;
-    if(hit){
-     eventTime=at+Math.max(0,elapsed-1/60)+hit.time*Math.min(elapsed,1/60);
-     const position=add(previous,add(next,previous,-1),hit.time);
-     if(hit.target)hitTargets.add(hit.target);
-     for(const h of byType.get('ProjectileHit')||[]){
-      outputs.set(h.$id,{OnHitType:hit.target?'FieldObject':'Ground',OnHitTarget:hit.target,OnHitPosition:position,HitPosition:position,HitDirection:d,Label:label,OnHitLabel:label});
-      emit(h.$id,'Trigger');
-     }
-     eventTime=endTime;
-     if(!hit.target||spec.PenetrateType!=='All')return;
-    }
-    previous=next;
-    if(elapsed<life){const nextAt=Math.min(life,elapsed+1/60);pending.push({time:at+nextAt,run:()=>step(nextAt)});}
+   const seen=new Set();
+   const accel=spec.Accel??0,angularSpeed=spec.HomingAngularSpeed??0;
+   let state={position:start,direction:d,speed:spec.Speed};
+   function sweep(from,to,heading,previous,elapsed){
+    return sweepProjectile(from,to,targets,live.walls,spec,heading,seen,(body,point,fraction)=>{
+     const savedTime=eventTime;
+     eventTime=at+previous+fraction*(elapsed-previous);
+     // The map walls are field objects. Ground is the separate height-map event.
+     const stop=report('FieldObject',body,point,heading);
+     eventTime=savedTime;
+     return stop;
+    });
+   }
+   const step=(previous,elapsed)=>{
+    const next=stepHomingProjectile(state,elapsed-previous,{accel,angularSpeed,
+     target:following&&!following.absent?bound(following):null});
+    if(sweep(state.position,next.position,next.direction,previous,elapsed))return;
+    state=next;
+    if(elapsed>=life){report('SelfDestruction',null,next.position,next.direction);return;}
+    const nextAt=Math.min(life,elapsed+1/60);
+    pending.push({time:at+nextAt,run:()=>step(elapsed,nextAt)});
    };
+   if(input(n,'CalculateInner',false)&&sweep(bound(owner),start,d,0,0))return;
    const tick=Math.min(life,1/60);
-   pending.push({time:at+tick,run:()=>step(tick)});
+   pending.push({time:at+tick,run:()=>step(0,tick)});
    return;
   }
+  const trajectory=createHomingTrajectory({position:start,direction:d,speed:spec.Speed,accel:spec.Accel||0,
+   angularSpeed:spec.HomingAngularSpeed||0,target:following?bound(following):null});
   let stop=life;const hits=[];
   for(const t of targets){let prev=start;
    for(let f=1;f<=Math.ceil(life*60);f++){const elapsed=Math.min(life,f/60),pos=trajectory(elapsed),delta=add(pos,prev,-1),len=length(delta),toward=add(bound(t),prev,-1),u=len?Math.max(0,Math.min(1,toward.reduce((s,x,i)=>s+x*delta[i],0)/(len*len))):0;
@@ -425,7 +483,7 @@ export function* runActionGraph(graph,index,options={}){
    addPreset(spec.ExpirePreset,at+stop,{graphPosition:trajectory(stop)});
    if(spec.Exploding)addPreset(spec.ExplosionPreset,at+stop,{graphPosition:trajectory(stop)});
   }
-  for(const hit of hits)pending.push({time:at+hit.elapsed,run:()=>{for(const h of byType.get('ProjectileHit')||[]){outputs.set(h.$id,{OnHitType:'FieldObject',OnHitTarget:hit.t,OnHitPosition:hit.position,HitPosition:hit.position,HitDirection:d,Label:input(n,'Label',0),OnHitLabel:input(n,'Label',0)});emit(h.$id,'Trigger');}}});
+  for(const hit of hits)pending.push({time:at+hit.elapsed,run:()=>report('FieldObject',hit.t,hit.position,d)});
  }
  function flush(){let count=0;while(pending.some(e=>e.time<=time+1e-9)){
   if(++count>10000)throw Error('Graph event queue did not settle');const event=pending.find(e=>e.time<=time+1e-9);pending.splice(pending.indexOf(event),1);

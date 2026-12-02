@@ -1,7 +1,14 @@
-import {moveCharacter} from './movement.js';
+import {hasClearMovement} from './movement.js';
 
 const key=(x,z)=>`${x},${z}`;
-const neighbors=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+const neighbors=[[1,0],[0,1],[-1,0],[0,-1]];
+const distanceRisk=10;
+export const riskPerAttack=100;
+
+export function gridCoordinate(value){
+ const coordinate=Math.fround(value),rounded=Math.round(coordinate);
+ return rounded%2!==0&&coordinate===rounded-.5?rounded-1:rounded;
+}
 
 export class BattleRiskMap {
  constructor(){this.ranges=new Map();this.attack=[new Map(),new Map()];this.positions=new Map();}
@@ -31,13 +38,13 @@ export class BattleRiskMap {
  updatePositions(units){
   for(const unit of units){
    if(unit.hp<=0){this.positions.delete(unit.id);continue;}
-   const [x,,z]=unit.position,tx=Math.round(x),tz=Math.round(z),prior=this.positions.get(unit.id);
+   const [x,,z]=unit.position,tx=gridCoordinate(x),tz=gridCoordinate(z),prior=this.positions.get(unit.id);
    if(!prior||prior.tx!==tx||prior.tz!==tz)this.positions.set(unit.id,{x,z,tx,tz,team:unit.team});
   }
  }
 
  riskAt(team,[x,,z],attackOnly=true){
-  const tx=Math.round(x),tz=Math.round(z);
+  const tx=gridCoordinate(x),tz=gridCoordinate(z);
   let risk=this.attack[team].get(key(tx,tz))??0;
   if(attackOnly)return risk;
   for(const enemy of this.positions.values())if(enemy.team!==team&&Math.abs(enemy.tx-tx)<=5&&Math.abs(enemy.tz-tz)<=5){
@@ -46,25 +53,28 @@ export class BattleRiskMap {
   return risk;
  }
 
- nextPosition(unit,units,bounds,depth,satisfy){
-  const [x,,z]=unit.position,origin=[Math.round(x),0,Math.round(z)];
-  const open=[{position:origin,first:null,depth:0,cost:0}],visited=new Map([[key(origin[0],origin[2]),0]]);
+ nextPosition(unit,bounds,depth,satisfy,rng){
+  const [x,y,z]=unit.position,origin=[gridCoordinate(x),y,gridCoordinate(z)];
+  const order=neighbors.slice();
+  if(rng)for(let i=0;i<order.length-1;i++){
+   const j=i+rng.nextUint()%(order.length-i);
+   [order[i],order[j]]=[order[j],order[i]];
+  }
+  const open=[{position:origin,depth:0}],visited=new Set([key(origin[0],origin[2])]);
   let best=null,bestRisk=this.riskAt(unit.team,unit.position);
-  while(open.length){
-   open.sort((a,b)=>a.cost-b.cost);
-   const node=open.shift(),risk=this.riskAt(unit.team,node.position);
-   if(node.first&&risk<bestRisk){best=node.first;bestRisk=risk;if(risk<=satisfy)break;}
+  // SearchNextPositionFor scores each destination with its parent's breadth-first depth.
+  for(let i=0;i<open.length&&bestRisk>satisfy;i++){
+   const node=open[i];
    if(node.depth>=depth)continue;
-   for(const [dx,dz] of neighbors){
-    const next=[node.position[0]+dx,0,node.position[2]+dz],id=key(next[0],next[2]);
-    const cost=node.cost+Math.hypot(dx,dz)+this.riskAt(unit.team,next);
-    if(cost>=(visited.get(id)??Infinity))continue;
-    const from=node.first?node.position:unit.position;
-    const body={position:from,team:unit.team};
-    const possible=moveCharacter(body,next,units.filter(other=>other!==unit),bounds);
-    if(Math.hypot(possible[0]-next[0],possible[2]-next[2])>1e-4)continue;
-    visited.set(id,cost);
-    open.push({position:next,first:node.first??next,depth:node.depth+1,cost});
+   for(const [dx,dz] of order){
+    const next=[node.position[0]+dx,y,node.position[2]+dz],id=key(next[0],next[2]);
+    if(visited.has(id))continue;
+    const from=node.depth===0?unit.position:node.position;
+    if(!hasClearMovement(unit,from,next,[],bounds))continue;
+    visited.add(id);
+    const score=this.riskAt(unit.team,next)+distanceRisk*node.depth;
+    if(score<bestRisk){best=next;bestRisk=score;}
+    open.push({position:next,depth:node.depth+1});
    }
   }
   return best;

@@ -59,6 +59,7 @@ function event(e){
  matchHud?.record(e,game);
  if(e.type==='action-cancel')view.cancelAction(e);
  if(e.type==='equipment-effect')view.playPreset(game.get(e.unit),e.preset,e.time);
+ if(e.type==='stage-effect')view.playPreset(game.get(e.unit),e.preset,e.time,game.get(e.source));
  if(['damage','shield','heal'].includes(e.type)&&view?.fullEffects&&!view.contextLost){
   const u=game.get(e.unit),p=view.map.projectWorld([u.position[0],1.3,u.position[2]]),el=document.createElement('span');
   el.className='float-number '+e.type+(e.critical?' critical':'');

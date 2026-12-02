@@ -6,7 +6,7 @@ import {actionModules} from '/gtlibrary/gtfx/action-modules.js';
 import {loadMapRuntime} from '/gtlibrary/gtmap/load-map.js';
 import {resolveFacing} from '/gtlibrary/gtfx/targeting.js';
 import {screenMeshCoverage} from '/gtlibrary/gtfx/screen-viewport.js?arena-cover=3';
-import {readArenaWalls} from './movement.js';
+import {characterSize,readArenaWalls} from './movement.js';
 import {battlePose,deathHold,resultDelay} from './battle-presentation.js';
 import {bindUnitHud,createUnitHud,updateUnitHud} from './battle-hud.js';
 import {battleStyleFor} from './equipment.js';
@@ -54,7 +54,10 @@ export class NativeView {
   this.ailmentAtlas=uiAtlas;
   this.ailmentImage=await GTResources.image(new URL(uiAtlas.meta.image,new URL(uiAtlasUrl,location.href)).href);
   renderer.setClearColor(0x151923,1);
-  const floor=doc.layers.find(l=>l.name==='floor').tiles;this.bounds={minX:Math.min(...floor.map(t=>t.x))+.3,maxX:Math.max(...floor.map(t=>t.x))-.3,minZ:Math.min(...floor.map(t=>t.z))+.3,maxZ:Math.max(...floor.map(t=>t.z))-.3,walls:readArenaWalls(doc.arrays)};
+  const floor=doc.layers.find(l=>l.name==='floor').tiles;
+  this.bounds={minX:Math.min(...floor.map(t=>t.x))+.3,maxX:Math.max(...floor.map(t=>t.x))-.3,
+   minZ:Math.min(...floor.map(t=>t.z))+.3,maxZ:Math.max(...floor.map(t=>t.z))-.3,walls:readArenaWalls(doc.arrays)};
+  if(floor.some(tile=>tile.y!==floor[0].y))this.bounds.floorHeights=new Map(floor.map(({x,y,z})=>[`${x},${z}`,y]));
   const resize=()=>{
    const {clientWidth:width,clientHeight:height}=this.host;
    if(!width||!height)return;
@@ -193,16 +196,26 @@ export class NativeView {
    player.active=true;player.moduleMode=true;player.options={showTarget:false};player.group.visible=true;player.module={actor:{end:1,clips:[]},tracks:[]};
   }
  }
- playPreset(u,preset,start){
+ playPreset(u,preset,start,sourceUnit){
   if(!this.fullEffects)return;
-  const a=this.actors.get(u.id),source=this.presets.get(preset);
-  if(!a||!source)return;
+  const a=this.actors.get(u.id);
+  const source=sourceUnit?{pool:this.pools.get(sourceUnit.key),effect:sourceUnit.resource.index.effects.find(e=>e.preset===preset&&!e.unavailable)}:this.presets.get(preset);
+  if(!a||!source?.pool||!source.effect)return;
   const {pool,effect}=source,duration=effect.duration;
   const root=new THREE.Group();root.position.set(u.position[0],0,-u.position[2]);this.scene.add(root);
   const runtime={...a.rt,scene:root,index:pool.index,textures:pool.textures,geometries:pool.geometries,cameraConfig:pool.cameraConfig};
   const fx=new FxActionPlayer(runtime);
-  fx.load({id:preset,duration,tracks:[{at:0,effect,link:{delay:0,fxEnd:duration,graphPosition:[0,0,0]}}]},{showTarget:false});
-  this.effects.add({root,fx,start,duration});
+  const link={delay:0,fxEnd:duration,graphPosition:[0,0,0]};
+  let follow;
+  if(sourceUnit){
+   link.graphPosition[1]=characterSize[1]/2;
+   link.graphFollow=true;
+   link.graphOwnerAtBirth=[0,0,0];
+   link.graphPath=[{time:0,position:[0,0,0]}];
+   follow={unit:u,origin:u.position.slice(),path:link.graphPath};
+  }
+  fx.load({id:preset,duration,tracks:[{at:0,effect,link}]},{showTarget:false});
+  this.effects.add({root,fx,start,duration,follow});
  }
  actionPose(actor,u,module,options){
   actor.origin=u.action.origin.slice();actor.actionToken=u.action.token;

@@ -34,7 +34,10 @@ export function battlePose(u,game,time,damaged='damaged'){
   return {name:'victory_get',facing,time:post-resultStart};
  }
  const ailment=u.ailment;
- if(!ailment||time>=ailment.until)return null;
+ if(!ailment||time>=ailment.until){
+  if(u.stunAt!=null&&time>=u.stunAt&&time<u.stunUntil)return {name:damaged,facing:u.facing,time:time-u.stunAt};
+  return null;
+ }
  const elapsed=time-ailment.at,facing=ailment.facing||u.facing;
  if(ailment.kind==='aerial')return {name:damaged,facing,time:elapsed,height:aerialHeight(elapsed,ailment.until-ailment.at)};
  if(ailment.kind==='down')return {name:'prostrate',fallback:damaged,facing:sideFacing(facing),time:elapsed};
