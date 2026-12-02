@@ -10,6 +10,7 @@ const classes={
  DefenseScale:['防御','DefenseScale','ic_def_buff','ic_def_debuff'],
  MeleeDefenseScale:['近程防御','DefenseScale','ic_def_buff','ic_def_debuff'],
  ProjectileDefenseScale:['远程防御','DefenseScale','ic_def_buff','ic_def_debuff'],
+ DefenseDamageScale:['承伤降低','DefenseScale','ic_buff_all_defense_damage_up'],
  DamageResistance:['属性抗性','Resistance','ic_def_buff','ic_ground_debuff',.01],
  DamageReduction:['固定减伤',null,'ic_def_buff'],
  Critical:['暴击率','Critical','ic_critical_buff','ic_critical_debuff',.01],

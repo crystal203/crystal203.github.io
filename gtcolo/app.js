@@ -464,7 +464,12 @@ async function boot(){
  for(const p of placements)p.equipment=normalizeEquipment(savedGear[`${p.team}:${p.key}`],equipmentCatalog,roster.heroes.find(h=>h.key===p.key));
  buildFormationBoard();
  matchHud=new BattleHud($('#battle-hud'));
- game=new Colosseum(roster,resources,options,{equipmentCatalog,accountBonuses:loadAccountBonuses(bonusGroups),onEvent:event,onAction:(u,module,options)=>view.play(u,module,options)});await reset();
+ game=new Colosseum(roster,resources,options,{
+  equipmentCatalog,accountBonuses:loadAccountBonuses(bonusGroups),onEvent:event,
+  onAction:(u,module,options)=>view.play(u,module,options),
+  projectileEffects:(u,origin,start,options)=>view.fullEffects?
+   (tracks,flight)=>view.playProjectileEffects(u,origin,start,options,tracks,flight):null,
+ });await reset();
  window.GTColo={game,view,roster};requestAnimationFrame(loop);
 }
 function loop(now){

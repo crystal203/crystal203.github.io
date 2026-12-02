@@ -3,9 +3,10 @@ import {effectLookup} from '/gtlibrary/gtfx/effect-lookup.js';
 import {nativeVectorAngle,createGraphMirages} from '/gtlibrary/gtfx/graph-native-extensions.js';
 import {graphEase} from '/gtlibrary/gtfx/graph-preview-helpers.js';
 import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
-import {createHomingTrajectory,stepHomingProjectile} from '/gtlibrary/gtfx/native-projectile.js';
+import {stepHomingProjectile} from '/gtlibrary/gtfx/native-projectile.js';
 import {targetPositions,aimDirection} from '/gtlibrary/gtfx/targeting.js';
-import {boundsDistance,overlapsGraphArea,sweepProjectile} from './movement.js';
+import {boundsDistance,overlapsGraphArea,shortDashPath,sweepProjectile} from './movement.js';
+import {stunFactors} from './native-combat-resources.js';
 // Bounded interpreter for exported CharacterTool/VisualScripting action graphs.
 // Node types and ports define behavior; graph/actor names are only resource keys.
 const unwrap=v=>v&&typeof v==='object'&&'$content' in v?unwrap(v.$content):Array.isArray(v)?v.map(unwrap):v;
@@ -47,7 +48,6 @@ function compileGraph(graph){
  compiled={values,controls,byType,initialVars};compiledGraphs.set(graph,compiled);
  return compiled;
 }
-const stunFactors={None:0,Normal:2,NormalEnhanced:4,NormalStrong:6,Strong:8,UltimateStrong:18,SystemGimmick:20};
 const passive=new Set(['PlaySound','PlayDefaultVoice','PlayCameraShake','SetIsControllingCharacter','SetIsRunCancelable','LockDirection','UnLockDirection','SetActionActive','SetOwnerDirection','SetLockedTarget','SetAimPoint','SetupRoleParameter','ApplyHeal','ApplyAggro','SetCwpDarken','UnSetCwpDarken','SetSupportDarken','UnsetSupportDarken','ChangeSupportCrashBehaviour','CacheAudioSource','DisposeAudioSource','PlayCameraShakeFadeout','ChangeCrashBehaviour','SetLeaderDarken','UnsetLeaderDarken','SetCustomBattleStyleAnim','SetRoleChargeIcon','SetRoleIcon','DecreaseUseLeft','ResetAggro','ApplyDrainShield','PlayVoice','RecoverMana','CureAllDebuff']);
 export function sampleGraphPath(samples,time){
  if(!samples?.length)return [0,0,0];
@@ -96,6 +96,7 @@ export function* runActionGraph(graph,index,options={}){
  let effects=effectMaps.get(index);
  if(!effects){effects=effectLookup(index.effects);effectMaps.set(index,effects);}
  let time=0,oldTime=-1e-7,dt=1/60,eventTime=0,routine=null,finished=false,end=0,dash=null,operations=0,checkResult;
+ let inProjectileCallback=false;
  const alpha=[],sorting=[],mirageState=createGraphMirages();let alphaValue=1;
  const recent=[],optionCooldowns=new Map(),globalFired=new Set(),pending=[],buffs=new Set(options.activeBuffs||[]),spineSamples=[];
  const live=options.live;
@@ -110,6 +111,11 @@ export function* runActionGraph(graph,index,options={}){
   }
  };
  const emitFrame=()=>{if(live&&events.length)live.onEvents(events.splice(0));};
+ const moveOwner=(destination,moveType)=>{
+  if(!live?.moveOwner){owner.position=destination;return;}
+  emitFrame();
+  owner.position=live.moveOwner(destination,moveType);
+ };
  const staminaBefore=options.stamina??options.native?.battleDefaults?.maxStamina??200;let stamina=staminaBefore;
  let jump=null;let spineOffset=[0,0,0],spineAngle=0,syncInfo={positions:[],integers:[]},hitCount=options.hitCount??0;
  const native=options.native;
@@ -214,7 +220,10 @@ export function* runActionGraph(graph,index,options={}){
    case 'GetClosestCollidedFieldObjects':{const origin=bound(owner,v('Pivot','Root')),delta=vector(v('Direction'));return options.clipMovement?.(origin,delta,v('EntityGroup'))??add(origin,delta);}
    case 'GetOwnerPosition':return bound(owner,v('Pivot','Root'));
    case 'GetBoundPosition':return bound(v('Target'),v('Pivot','Center'));
-   case 'GetGroundPosition':{const p=vector(v('Position')).slice();p[1]=0;return p;}
+   case 'GetGroundPosition':{
+    const position=vector(v('Position'));
+    return options.groundPosition?.(position)??[position[0],0,position[2]];
+   }
    case 'IsHittable':return target;
    case 'GetBoundDistance':return boundsDistance(v('Current',owner).position,v('Target',target).position);
    case 'GetOptionApply':return optionIds.has(v('TargetId'));
@@ -260,7 +269,8 @@ export function* runActionGraph(graph,index,options={}){
   const track={effect,at:0,link:{delay:eventTime,end:0,clips:[],screen,directed:length(dir)>0,
    graphDirection:dir,graphPosition:position,graphOwnerAtBirth:owner.position.slice(),graphFollow:parent===owner,
    scaleFactor:typeof scale==='number'?scale:1,fxEnd:eventTime+effect.duration}};
-  if(!options.headless){tracks.push(track);events.push({time:eventTime,type:kind(n),node:n.$id,preset});}
+  if(inProjectileCallback&&options.liveProjectileEffects)live?.projectileEffects?.([track]);
+  else if(!options.headless){tracks.push(track);events.push({time:eventTime,type:kind(n),node:n.$id,preset});}
   outputs.set(n.$id,{PooledObject:track});return track;
  }
  function run(n){
@@ -270,6 +280,7 @@ export function* runActionGraph(graph,index,options={}){
   if(passive.has(k)){
    if(['ApplyHeal','ApplyDrainShield','RecoverMana','CureAllDebuff'].includes(k))events.push({type:k,time:eventTime,target:v('HealTarget',v('Target',owner))?.combatId,amount:v('Amount',0),ratio:v('Ratio',0)});
    if(k==='ApplyAggro')events.push({type:k,time:eventTime,target:v('AggroTarget')?.combatId,amount:v('Amount',0),duration:v('Duration',0)});
+   if(k==='ChangeSupportCrashBehaviour')events.push({type:k,time:eventTime,behaviour:v('CrashBehaviour','None')});
    if(k==='SetIsControllingCharacter')events.push({type:k,time:eventTime,controlsMovement:v('IsControllingCharacter',true)});if(k==='ResetAggro')events.push({type:k,time:eventTime});out('OutputTrigger');return;
   }
   switch(k){
@@ -346,17 +357,23 @@ export function* runActionGraph(graph,index,options={}){
    // ShortDash decelerates from DashSpeed to zero: distance = speed * duration / 2.
    case 'PlayDash':{
     const duration=v('DashDuration',0),start=owner.position.slice(),speed=v('DashSpeed',0);
-    const directionVector=vector(v('Direction',direction)),focus=v('Target',target);
-    const distance=Math.min(speed*duration*.5,Math.max(v('ManualMinDistance',0),boundsDistance((focus??target).position,start)));
+    const focus=v('Target');
+    const focusPosition=focus&&!focus.absent&&(!options.targetIds||focus.combatId!=null)?focus.position:null;
+    const path=shortDashPath(start,focusPosition,vector(v('Direction',direction)),speed,duration,
+     v('ManualMinDistance',0),options.manualControl?speed:speed*.6);
     const at=eventTime+v('StayDuration',0);
     if(duration>0){
-     events.push({type:k,time:eventTime,delay:at,duration,distance,direction:directionVector,slide:v('DashOnBlockType','Slide')!=='Stop'});
-     if(!live)dash={at,duration,start,end:add(start,directionVector,distance)};
+     events.push({type:k,time:eventTime,delay:at,duration,...path,slide:v('DashOnBlockType','Slide')!=='Stop'});
+     if(!live)dash={at,duration,start,end:add(start,path.direction,path.distance)};
     }
     break;
    }
-   case 'ExecuteLerpMove':owner.position=add(vector(v('StartPos')),add(vector(v('TargetPos')),vector(v('StartPos')),-1),v('Progress'));break;
-   case 'ExcuteInstantMove':owner.position=vector(v('TargetPos'));break;
+   case 'ExecuteLerpMove':{
+    const from=vector(v('StartPos')),to=vector(v('TargetPos')),progress=Math.max(0,Math.min(1,v('Progress',0)));
+    moveOwner(add(from,add(to,from,-1),progress),v('MoveType',''));
+    break;
+   }
+   case 'ExcuteInstantMove':moveOwner(vector(v('TargetPos')),v('MoveType',''));break;
    case 'CollisionCalculateStart':{const c=v('Calculator');if(c){c.active=true;c.elapsed=0;c.hits.clear();c.hitCounts.clear();c.lastHit.clear();}break;}
    case 'CollisionCalculateEnd':for(const c of allInputs(n,'Calculator'))if(c)c.active=false;break;
    case 'WhileCollisionCalculate':case 'CollisionCalculateOnce':{
@@ -395,6 +412,7 @@ export function* runActionGraph(graph,index,options={}){
     const applyAilment=!v('ApplyOnlyTarget',false)||recipient===target;
     events.push({type:k,time:eventTime,node:n.$id,target:recipient?.combatId,modifier:v('Modifier',1),
      damageType:v('DamageType',options.action?.BaseDamageType),damageSourceType:v('DamageSourceType',options.damageSourceType),
+     continueAfterDeath:finished&&routine?.active===true,
      skipActionScale:!!modifierScale,ailment:applyAilment?v('AilmentInfo',null):null,
      ailmentRatio:v('AilmentRatio',1),forceAilment:applyAilment&&v('IsForceAilment',false),
      stun:v('StunDuration',0),stunFactor:stunFactors[v('StunFactor','None')],forceCritical:v('ForceCritical',false)});
@@ -424,66 +442,114 @@ export function* runActionGraph(graph,index,options={}){
   const at=eventTime,d=vector(input(n,'Direction',direction)),start=add(vector(input(n,'Position',bound(owner))),d,info.Offset||0);
   // The high-angle class draws an arc, but collision advances along the launch direction.
   // Its lifetime is capped by the distance to TargetPos sampled at launch.
-  const life=highAngleProjectilePresets.has(spec.PresetName)?
-   Math.min(spec.Lifetime,length(add(vector(input(n,'TargetPos')),start,-1))/spec.Speed):spec.Lifetime;
+  const arcTarget=highAngleProjectilePresets.has(spec.PresetName)?vector(input(n,'TargetPos')):null;
+  const arcDistance=arcTarget?length(add(arcTarget,start,-1)):0;
+  const life=arcTarget?Math.min(spec.Lifetime,arcDistance/spec.Speed):spec.Lifetime;
   const label=input(n,'Label',0),following=input(n,'TargetToFollow'),handlers=byType.get('ProjectileHit')||[];
   function report(type,body,position,heading){
-   const previous=checkResult;
+   const previous=checkResult,previousCallback=inProjectileCallback;
    checkResult=undefined;
+   inProjectileCallback=true;
    for(const node of handlers){
     outputs.set(node.$id,{OnHitType:type,OnHitTarget:body,OnHitPosition:position,HitPosition:position,HitDirection:heading,Label:label,OnHitLabel:label});
     emit(node.$id,'Trigger');
    }
    const stop=checkResult??!!body;
    checkResult=previous;
+   inProjectileCallback=previousCallback;
    return stop;
   }
-  if(live){
-   const seen=new Set();
-   const accel=spec.Accel??0,angularSpeed=spec.HomingAngularSpeed??0;
-   let state={position:start,direction:d,speed:spec.Speed};
-   function sweep(from,to,heading,previous,elapsed){
-    return sweepProjectile(from,to,targets,live.walls,spec,heading,seen,(body,point,fraction)=>{
-     const savedTime=eventTime;
-     eventTime=at+previous+fraction*(elapsed-previous);
-     // The map walls are field objects. Ground is the separate height-map event.
-     const stop=report('FieldObject',body,point,heading);
-     eventTime=savedTime;
-     return stop;
-    });
+  const seen=new Set(),walls=live?.walls??options.projectileWalls;
+  const accel=spec.Accel??0,angularSpeed=spec.HomingAngularSpeed??0;
+  let state={position:start,direction:d,speed:spec.Speed};
+  const playLive=live?.projectileEffects;
+  const draw=playLive||!options.headless&&!options.liveProjectileEffects;
+  const arcBase=start[1]+(spec.ExtraSingleParameters?.[1]??0);
+  function flightPosition(position,when){
+   if(!arcTarget)return position;
+   const mid=.75+(spec.ExtraSingleParameters?.[0]??0),rise=arcTarget[1]-arcBase;
+   const progress=life>1e-5?(when-at)*spec.Speed/arcDistance:0;
+   return [position[0],arcBase+progress*(4*mid-rise+2*progress*(rise-2*mid)),position[2]];
+  }
+  const path=draw?[{time:at,position:flightPosition(start,at)}]:null,flightTracks=[];
+  const directionPath=path&&angularSpeed>0?[{time:at,position:d}]:null;
+  const flight=playLive?{until:at+life}:null;
+  function addPreset(preset,when,link={},output=tracks){
+   if(!path||!preset)return;
+   const effect=effects.get(preset);
+   if(!effect)throw Error('Missing graph projectile FX: '+preset);
+   const effectLink={delay:when,end:0,clips:[],anchor:'center',graphDirection:d,graphPosition:start,fxEnd:when+effect.duration,...link};
+   output.push({effect,at:0,link:effectLink});
+  }
+  function playPreset(preset,when,link){
+   if(!preset||!path)return;
+   const output=playLive?[]:tracks;
+   addPreset(preset,when,link,output);
+   playLive?.(output);
+  }
+  playPreset(spec.ShootEffectPreset,at);
+  if(path)for(const preset of [spec.PresetName,...(spec.ExtraPoolInfo||[]).map(p=>p.PresetName)]){
+   addPreset(preset,at,{motionPath:path,directionPath,fxEnd:at+life},flightTracks);
+  }
+  if(flightTracks.length){
+   if(playLive)playLive(flightTracks,flight);
+   else tracks.push(...flightTracks);
+  }
+  function sampleFlight(when,position,heading){
+   if(!path)return;
+   const sample={time:when,position:flightPosition(position,when)};
+   if(path.at(-1).time===when)path[path.length-1]=sample;
+   else path.push(sample);
+   if(directionPath){
+    const sample={time:when,position:heading};
+    if(directionPath.at(-1).time===when)directionPath[directionPath.length-1]=sample;
+    else directionPath.push(sample);
    }
-   const step=(previous,elapsed)=>{
-    const next=stepHomingProjectile(state,elapsed-previous,{accel,angularSpeed,
-     target:following&&!following.absent?bound(following):null});
-    if(sweep(state.position,next.position,next.direction,previous,elapsed))return;
-    state=next;
-    if(elapsed>=life){report('SelfDestruction',null,next.position,next.direction);return;}
-    const nextAt=Math.min(life,elapsed+1/60);
-    pending.push({time:at+nextAt,run:()=>step(elapsed,nextAt)});
-   };
-   if(input(n,'CalculateInner',false)&&sweep(bound(owner),start,d,0,0))return;
-   const tick=Math.min(life,1/60);
-   pending.push({time:at+tick,run:()=>step(0,tick)});
-   return;
   }
-  const trajectory=createHomingTrajectory({position:start,direction:d,speed:spec.Speed,accel:spec.Accel||0,
-   angularSpeed:spec.HomingAngularSpeed||0,target:following?bound(following):null});
-  let stop=life;const hits=[];
-  for(const t of targets){let prev=start;
-   for(let f=1;f<=Math.ceil(life*60);f++){const elapsed=Math.min(life,f/60),pos=trajectory(elapsed),delta=add(pos,prev,-1),len=length(delta),toward=add(bound(t),prev,-1),u=len?Math.max(0,Math.min(1,toward.reduce((s,x,i)=>s+x*delta[i],0)/(len*len))):0;
-    if(length(add(bound(t),add(prev,delta,u),-1))<=(spec.HitBoxWidth||0)/2+(options.targetRadius??.275)){hits.push({t,elapsed:Math.max(0,(f-1+u)/60),position:add(prev,delta,u)});break;}prev=pos;}
+  function finish(when,position,heading,reason){
+   if(!path)return;
+   sampleFlight(when,position,heading);
+   if(flight)flight.until=when;
+   else for(const track of flightTracks)track.link.fxEnd=when;
+   const link={graphPosition:position,graphDirection:heading};
+   if(reason==='SelfDestruction')playPreset(spec.ExpirePreset,when,link);
+   if(reason!=='ForceEliminate'&&spec.Exploding)playPreset(spec.ExplosionPreset,when,link);
   }
-  hits.sort((a,b)=>a.elapsed-b.elapsed);if(spec.PenetrateType!=='All'&&hits.length){stop=hits[0].elapsed;hits.length=1;}
-  if(!options.headless){
-   const path=Array.from({length:Math.ceil(stop*60)+1},(_,i)=>({time:at+Math.min(stop,i/60),position:trajectory(Math.min(stop,i/60))}));
-   const addPreset=(preset,when,link={})=>{if(!preset)return;const e=effects.get(preset);if(!e)throw Error('Missing graph projectile FX: '+preset);tracks.push({effect:e,at:0,link:{delay:when,end:0,clips:[],anchor:'center',graphDirection:d,graphPosition:start,fxEnd:when+e.duration,...link}});};
-   addPreset(spec.ShootEffectPreset,at);
-   for(const preset of [spec.PresetName,...(spec.ExtraPoolInfo||[]).map(p=>p.PresetName)])addPreset(preset,at,{motionPath:path,fxEnd:at+stop});
-   for(const hit of hits)addPreset(spec.HitPreset,at+hit.elapsed,{graphPosition:hit.position});
-   addPreset(spec.ExpirePreset,at+stop,{graphPosition:trajectory(stop)});
-   if(spec.Exploding)addPreset(spec.ExplosionPreset,at+stop,{graphPosition:trajectory(stop)});
+  function sweep(from,to,heading,previous,elapsed){
+   const hit=sweepProjectile(from,to,targets,walls,spec,heading,seen,(body,point,fraction)=>{
+    const savedTime=eventTime;
+    eventTime=at+previous+fraction*(elapsed-previous);
+    if(body)playPreset(spec.HitPreset,eventTime,{graphPosition:point,graphDirection:heading});
+    // The map walls are field objects. Ground is the separate height-map event.
+    const stop=report('FieldObject',body,point,heading);
+    eventTime=savedTime;
+    return stop;
+   });
+   if(hit)finish(at+previous+hit.time*(elapsed-previous),hit.point,heading,'FieldObject');
+   return hit;
   }
-  for(const hit of hits)pending.push({time:at+hit.elapsed,run:()=>report('FieldObject',hit.t,hit.position,d)});
+  const step=(previous,elapsed)=>{
+   if(live?.ownerDead?.()){
+    report('ForceEliminate',null,state.position,state.direction);
+    finish(at+elapsed,state.position,state.direction,'ForceEliminate');
+    return;
+   }
+   const next=stepHomingProjectile(state,elapsed-previous,{accel,angularSpeed,
+    target:following&&!following.absent?bound(following):null});
+   if(sweep(state.position,next.position,next.direction,previous,elapsed))return;
+   state=next;
+   if(elapsed>=life){
+    report('SelfDestruction',null,next.position,next.direction);
+    finish(at+elapsed,next.position,next.direction,'SelfDestruction');
+    return;
+   }
+   sampleFlight(at+elapsed,next.position,next.direction);
+   const nextAt=Math.min(life,elapsed+1/60);
+   pending.push({time:at+nextAt,run:()=>step(elapsed,nextAt)});
+  };
+  if(input(n,'CalculateInner',false)&&sweep(bound(owner),start,d,0,0))return;
+  const tick=Math.min(life,1/60);
+  pending.push({time:at+tick,run:()=>step(0,tick)});
  }
  function flush(){let count=0;while(pending.some(e=>e.time<=time+1e-9)){
   if(++count>10000)throw Error('Graph event queue did not settle');const event=pending.find(e=>e.time<=time+1e-9);pending.splice(pending.indexOf(event),1);

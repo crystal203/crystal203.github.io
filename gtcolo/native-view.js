@@ -55,8 +55,10 @@ export class NativeView {
   this.ailmentImage=await GTResources.image(new URL(uiAtlas.meta.image,new URL(uiAtlasUrl,location.href)).href);
   renderer.setClearColor(0x151923,1);
   const floor=doc.layers.find(l=>l.name==='floor').tiles;
-  this.bounds={minX:Math.min(...floor.map(t=>t.x))+.3,maxX:Math.max(...floor.map(t=>t.x))-.3,
-   minZ:Math.min(...floor.map(t=>t.z))+.3,maxZ:Math.max(...floor.map(t=>t.z))-.3,walls:readArenaWalls(doc.arrays)};
+  const marginX=(1-characterSize[0])/2,marginZ=(1-characterSize[2])/2;
+  this.bounds={minX:Math.min(...floor.map(t=>t.x))-marginX,maxX:Math.max(...floor.map(t=>t.x))+marginX,
+   minZ:Math.min(...floor.map(t=>t.z))-marginZ,maxZ:Math.max(...floor.map(t=>t.z))+marginZ,
+   walls:readArenaWalls(doc.arrays),floorHeight:floor[0].y,partitionSize:doc.partitionSize};
   if(floor.some(tile=>tile.y!==floor[0].y))this.bounds.floorHeights=new Map(floor.map(({x,y,z})=>[`${x},${z}`,y]));
   const resize=()=>{
    const {clientWidth:width,clientHeight:height}=this.host;
@@ -220,6 +222,7 @@ export class NativeView {
  actionPose(actor,u,module,options){
   actor.origin=u.action.origin.slice();actor.actionToken=u.action.token;
   const native={...module.actor,directionPath:module.actor.directionPath??[{time:0,position:directions[options.direction]}]};
+  if(u.action.runtimeGraphMove)native.graphPath=[];
   actor.visualModule={...module,actor:this.fullEffects?native:{...native,mirages:[]},tracks:this.fullEffects?module.tracks:[]};
   const p=actor.player;
   p.direction=options.direction;p.active=true;p.moduleMode=true;p.options={...options,showTarget:false};p.module=actor.visualModule;
@@ -248,6 +251,7 @@ export class NativeView {
  }
  play(u,module,options){
   const actor=this.actors.get(u.id);if(!actor?.player)return;
+  if(options.chargePhase==='release')this.cancelAction({token:u.action.token,time:u.action.start});
   this.actionPose(actor,u,module,options);
   if(!this.fullEffects||!module.tracks.length)return;
   module=actor.visualModule;
@@ -264,6 +268,16 @@ export class NativeView {
   fx.load(followsOwner?{...module,tracks}:module,{...options,showTarget:false});
   const follow=followsOwner?{unit:u,path,origin:actor.origin}:null;
   this.effects.add({root:fxRoot,fx,start:u.action.start,duration:module.duration,follow,token:u.action.token});
+ }
+ playProjectileEffects(u,origin,start,options,tracks,flight){
+  const actor=this.actors.get(u.id);
+  if(!actor?.player||!tracks.length||!this.fullEffects)return;
+  const root=new THREE.Group();root.position.set(origin[0],origin[1],-origin[2]);this.scene.add(root);
+  const characterPlayer=Object.assign(Object.create(actor.player),{direction:options.direction});
+  const fx=new FxActionPlayer({...actor.rt,scene:root,characterPlayer});
+  fx.load({tracks},{...options,showTarget:false});
+  const duration=Math.max(...tracks.map(track=>track.at+track.link.fxEnd));
+  this.effects.add({root,fx,start,duration,flight});
  }
  cancelAction({token,time}){
   for(const effect of this.effects){
@@ -334,10 +348,11 @@ export class NativeView {
     p.module={actor:{end:Infinity,clips,graphPath:[{time:0,position:[0,0,0]}],directionPath:[{time:0,position:directions[facing]}]},tracks:[]};
     p.afterSample(pose.time);
    }else if(u.action){
-    const {start,motion,kind,controlsMovement}=u.action,t=visualTime-start;
+    const {start,motion,kind,controlsMovement,runtimeGraphMove}=u.action,t=visualTime-start;
     if(a.actionToken!==u.action.token)this.actionPose(a,u,u.action.module,{direction:u.facing});
     const module=a.visualModule;
-    a.root.position.set(a.origin[0]+motion[0],0,-(a.origin[2]+motion[2]));
+    if(runtimeGraphMove)a.root.position.set(u.position[0],u.position[1],-u.position[2]);
+    else a.root.position.set(a.origin[0]+motion[0],0,-(a.origin[2]+motion[2]));
     p.module=module;
     const actor=module.actor;
     if(u.moving&&kind==='basic'&&!controlsMovement&&u.hero.ai?.IsMovingAttack&&actor.graphPath&&
@@ -359,7 +374,7 @@ export class NativeView {
   }
   for(const e of this.effects){
    const elapsed=visualTime-e.start;
-   if(elapsed>=e.duration){e.fx.clear();e.root.removeFromParent();this.effects.delete(e);continue;}
+   if(elapsed>=(e.flight?.until??e.duration)){e.fx.clear();e.root.removeFromParent();this.effects.delete(e);continue;}
    if(e.follow){
     const {unit,path,origin}=e.follow;
     const height=this.actors.get(unit.id)?.root.position.y??0;

@@ -1,3 +1,8 @@
+// Oak.DamageStunConstants stores these Int32 values in compressed signed form.
+export const stunFactors=Object.freeze({
+ None:0,Normal:1,NormalEnhanced:2,NormalStrong:3,Strong:4,UltimateStrong:9,SystemGimmick:10,
+});
+
 // ManualSunyeoBattleAction.lua defines all four muzzle offsets. The exported
 // normal-action plan contains the lateral entries and needs the vertical pair.
 export const dabinAimOffsets={

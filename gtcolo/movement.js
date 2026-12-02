@@ -9,6 +9,45 @@ export function boundsDistance(first, second) {
  );
 }
 
+export function boundsDistanceXZ(first,second){
+ return Math.hypot(
+  Math.max(0,Math.abs(first[0]-second[0])-characterSize[0]),
+  Math.max(0,Math.abs(first[2]-second[2])-characterSize[2]),
+ );
+}
+
+export function boundsDistanceOnRay(start,end,direction){
+ let enter=0,exit=Infinity;
+ for(let axis=0;axis<3;axis++){
+  const offset=end[axis]-start[axis],extent=characterSize[axis],speed=direction[axis];
+  if(!speed){if(Math.abs(offset)>extent)return Infinity;continue;}
+  enter=Math.max(enter,(offset*Math.sign(speed)-extent)/Math.abs(speed));
+  exit=Math.min(exit,(offset*Math.sign(speed)+extent)/Math.abs(speed));
+ }
+ return enter<=exit?enter:Infinity;
+}
+
+export function dashAttackReach(unit,target,enemies,reach){
+ const start=unit.position,end=target.position;
+ const x=end[0]-start[0],z=end[2]-start[2],length=Math.hypot(x,z);
+ const direction=length?[x/length,0,z/length]:[0,0,0];
+ let closest=Infinity;
+ for(const enemy of enemies){
+  // The Lua calls use ignoreZeroDist=true and ignoreEtherealCrash=false.
+  const distance=boundsDistanceOnRay(start,enemy.position,direction);
+  if(distance>0)closest=Math.min(closest,distance);
+ }
+ return Math.min(reach,closest<=reach?closest:boundsDistanceOnRay(start,end,direction));
+}
+
+export function shortDashPath(start,target,facing,speed,duration,minDistance=0,directionalSpeed=speed){
+ if(!target)return {direction:facing,distance:directionalSpeed*duration/2};
+ const x=target[0]-start[0],z=target[2]-start[2],length=Math.hypot(x,z);
+ const reach=speed*duration/2;
+ const distance=minDistance<0?reach:Math.min(reach,Math.max(0,boundsDistance(start,target)-minDistance));
+ return {direction:length?[x/length,0,z/length]:[0,0,0],distance};
+}
+
 export function pointToCharacterXZ(point,position){
  return Math.hypot(Math.max(0,Math.abs(point[0]-position[0])-characterSize[0]/2),
   Math.max(0,Math.abs(point[2]-position[2])-characterSize[2]/2));
@@ -40,7 +79,9 @@ function contact(start, motion, center, extents=characterSize, axisStep=2) {
 }
 
 function blocksCharacter(unit,other) {
+ const supportCrash=unit.action?.supportCrashBehaviour;
  return unit!==other&&unit.team!==other.team&&other.hp>0&&!unit.action?.passCharacterCollision&&
+  supportCrash!=='Pass'&&supportCrash!=='Ethereal'&&other.action?.supportCrashBehaviour!=='Ethereal'&&
   Math.abs(unit.position[1]-other.position[1])<characterSize[1];
 }
 
@@ -81,7 +122,7 @@ function sweep(unit,destination,units,bounds,slide=false,collision){
  // Discard the component along the shallower overlap and sweep the leftover component again.
  const overlapX=axisOverlap(0,at,hit);
  const overlapZ=axisOverlap(2,at,hit);
- const remainder=1-hit.time;
+ const remainder=1-fraction;
  const slideTo=overlapX<overlapZ?[at[0],y,at[2]+dz*remainder]:[at[0]+dx*remainder,y,at[2]];
  return sweep({...unit,position:at},slideTo,units,bounds);
 }
@@ -118,29 +159,33 @@ export function advanceShortDash(unit,dash,step,units,bounds,collision={}){
  const from=unit.position;
  dash.startPosition??=from;
  const [dx,,dz]=dash.direction;
- const requested=[from[0]+dx*step,from[1],from[2]+dz*step];
+ const moveX=dx*step,moveZ=dz*step;
+ const toX=moveX?(bounds[moveX>0?'maxX':'minX']-from[0])/moveX:Infinity;
+ const toZ=moveZ?(bounds[moveZ>0?'maxZ':'minZ']-from[2])/moveZ:Infinity;
+ const fraction=Math.max(0,Math.min(1,toX,toZ));
+ const requested=[from[0]+moveX*fraction,from[1],from[2]+moveZ*fraction];
  const position=sweep(unit,requested,units,bounds,false,collision);
- if(distanceXZ(requested,position)<1e-5)return position;
+ const blocker=collision.hit;
+ if(!blocker&&fraction===1)return position;
  // ShortDashState stops on a second crash. On the first crash the Slide option
  // can switch to one cardinal direction, with reduced speed for the rest of the dash.
  if(dash.slide===false||dash.deflected||Math.abs(dx)<1e-5||Math.abs(dz)<1e-5){
   dash.distance=0;
   return position;
  }
- const blocker=collision.hit;
- if(!blocker){
-  dash.distance=0;
-  return position;
- }
- // ShortDashState compares both rays against the object that caused this crash.
- const gapX=from[0]-blocker.center[0],gapZ=from[2]-blocker.center[2];
- const limitX=blocker.extents[0]-characterSize[0]*.0005;
- const limitZ=blocker.extents[2]-characterSize[2]*.0005;
  const signX=Math.sign(dx),signZ=Math.sign(dz);
- const x=axisRayDistance(gapX,gapZ,limitX,limitZ,signX);
- const z=axisRayDistance(gapZ,gapX,limitZ,limitX,signZ);
+ // ShortDashState uses the pre-contact bounds. A block with no field object gives both rays zero.
+ let x=0,z=0;
+ if(blocker){
+  const gapX=from[0]-blocker.center[0],gapZ=from[2]-blocker.center[2];
+  const limitX=blocker.extents[0]-characterSize[0]*.0005;
+  const limitZ=blocker.extents[2]-characterSize[2]*.0005;
+  x=axisRayDistance(gapX,gapZ,limitX,limitZ,signX);
+  z=axisRayDistance(gapZ,gapX,limitZ,limitX,signZ);
+ }
  dash.direction=x>=z?[signX,0,0]:[0,0,signZ];
- dash.distance/=distanceXZ(dash.startPosition,position)<.15?14:3;
+ const [startX,startY,startZ]=dash.startPosition;
+ dash.distance/=Math.hypot(position[0]-startX,position[1]-startY,position[2]-startZ)<Math.fround(.15)?14:3;
  dash.deflected=true;
  return position;
 }
@@ -154,6 +199,26 @@ export function hasClearMovement(unit,start,end,units,bounds){
  const walker=start===unit.position?unit:{team:unit.team,action:unit.action,position:start};
  const position=moveCharacter(walker,end,units,bounds);
  return distanceXZ(position,end)<1e-4;
+}
+
+export function dashDurationUntilWall(position,direction,speed,duration,walls){
+ const reach=speed*duration/2;
+ if(!(reach>0))return 0;
+ const motion=[direction[0]*reach,0,direction[2]*reach];
+ let fraction=1;
+ for(const wall of walls??[]){
+  const distance=contact(position,motion,wall.center,wall.extents)?.time;
+  if(distance>0&&distance<fraction)fraction=distance;
+ }
+ return duration*fraction;
+}
+
+export function hasClearProjectileLane(start,target,walls,penetrating,halfHeight){
+ if(Math.abs(start[1]-target[1])>characterSize[1]/2+halfHeight)return false;
+ if(penetrating)return true;
+ const motion=[target[0]-start[0],0,target[2]-start[2]];
+ const targetTime=contact(start,motion,target)?.time??1;
+ return !walls?.some(wall=>(contact(start,motion,wall.center,wall.extents)?.time??Infinity)<targetTime);
 }
 
 function lineAvoidsRisk(from,to,riskAt){
@@ -250,6 +315,58 @@ export function selectFleeDirection(unit,target,probe,units,bounds){
  return best;
 }
 
+// ProjectileClassName 7 and 11 come from the object-pool prefabs. The projectile
+// table alone only describes the dimensions and penetration of these shots.
+const orientedProjectileName=/^(?:(?:old_)?legendary_hero_(?:myth_)?(?:sword|support)|(?:safeguard_)?succubus_noble_(?:myth_)?proj(?:_super)?(?:_myth)?(?:_cwp)?)$/;
+const cylinderProjectileName=/^summer_rie_cwp_proj(?:_myth)?$/;
+
+function sweptProjectileBox(start,end,motion,width,depth){
+ const travel=Math.hypot(motion[0],motion[2]);
+ const ux=travel>1e-5?motion[0]/travel:1,uz=travel>1e-5?motion[2]/travel:0;
+ const ax=Math.abs(ux),az=Math.abs(uz),along=(width+travel)/2,across=depth/2;
+ return {center:start.map((value,axis)=>(value+end[axis])/2),travel,ux,uz,ax,az,along,across,
+  x:ax*along+az*across,z:az*along+ax*across};
+}
+
+function orientedProjectileContact(box,center,extents){
+ const {center:[x,y,z],travel,ux,uz,ax,az,along,across}=box;
+ const dx=center[0]-x,dz=center[2]-z;
+ const xExtent=box.x+extents[0],zExtent=box.z+extents[2];
+ if(Math.abs(dx)>xExtent||Math.abs(dz)>zExtent||Math.abs(center[1]-y)>extents[1]+.125)return null;
+ const longitudinal=dx*ux+dz*uz, lateral=dz*ux-dx*uz;
+ const padding=extents[0]*ax+extents[2]*az;
+ if(Math.abs(longitudinal)>along+padding||Math.abs(lateral)>across+extents[0]*az+extents[2]*ax)return null;
+ const time=travel>1e-5?Math.max(0,Math.min(1,(longitudinal+travel-along-padding)/travel)):0;
+ return {time,point:center};
+}
+
+function cylinderProjectileContact(position, radius, center, extents){
+ if(Math.abs(position[1]-center[1])>extents[1]+.125)return null;
+ const closest=position.map((value,axis)=>Math.min(center[axis]+extents[axis],Math.max(center[axis]-extents[axis],value)));
+ const rank=(closest[0]-position[0])**2+(closest[2]-position[2])**2;
+ return rank<=radius*radius?{time:1,rank,point:closest}:null;
+}
+
+const projectileCharacterExtents=characterSize.map(size=>size/2);
+
+function specialProjectileContact(targets,walls,seen,check){
+ let earliest=null;
+ const isFirst=hit=>hit&&(!earliest||(hit.rank??hit.time)<(earliest.rank??earliest.time));
+ for(const wall of walls||[]){
+  if(seen?.has(wall))continue;
+  const extents=[wall.extents[0]-projectileCharacterExtents[0],Infinity,wall.extents[2]-projectileCharacterExtents[2]];
+  const hit=check(wall.center,extents);
+  if(isFirst(hit))earliest={...hit,target:null,wall};
+ }
+ for(const target of targets){
+  if(!target.position||target.absent||target.hp<=0||seen?.has(target.id))continue;
+  const [x,y,z]=target.position;
+  const hit=check([x,y+projectileCharacterExtents[1],z],projectileCharacterExtents);
+  if(isFirst(hit))earliest={...hit,target};
+ }
+ return earliest;
+}
+
 export function projectileContact(start, end, targets, shape, walls, direction, seen) {
  const motion = end.map((value,axis)=>value-start[axis]);
  // Oak.Projectile.GetSize uses width/depth on the ground plane and a .25
@@ -257,6 +374,13 @@ export function projectileContact(start, end, targets, shape, walls, direction, 
  const sized=shape.HitBoxWidth>0&&shape.HitBoxHeight>0,p2w=shape.P2w??1;
  const width=direction?(sized?shape.HitBoxWidth*p2w:.1):(shape.HitBoxWidth??0);
  const depth=direction?(sized?shape.HitBoxHeight*p2w:.1):width;
+ if(direction&&orientedProjectileName.test(shape.Name)){
+  const box=sweptProjectileBox(start,end,motion,width,depth);
+  return specialProjectileContact(targets,walls,seen,(center,extents)=>orientedProjectileContact(box,center,extents));
+ }
+ if(direction&&cylinderProjectileName.test(shape.Name)){
+  return specialProjectileContact(targets,walls,seen,(center,extents)=>cylinderProjectileContact(end,width,center,extents));
+ }
  const length=direction&&shape.Directional?Math.hypot(direction[0],direction[2]):0;
  const x=length?(width*Math.abs(direction[2])+depth*Math.abs(direction[0]))/length:width;
  const z=length?(width*Math.abs(direction[0])+depth*Math.abs(direction[2]))/length:depth;
@@ -282,7 +406,7 @@ export function sweepProjectile(start,end,targets,walls,spec,direction,seen,onCo
  while(true){
   const hit=projectileContact(start,end,targets,spec,walls,direction,seen);
   if(!hit)return null;
-  const point=start.map((value,axis)=>value+(end[axis]-value)*hit.time);
+  const point=hit.point??start.map((value,axis)=>value+(end[axis]-value)*hit.time);
   seen.add(hit.target?.id??hit.wall);
   const stop=onContact(hit.target,point,hit.time);
   const pierces=type==='all'||type==='enemy'&&!!hit.target;

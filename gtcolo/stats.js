@@ -56,7 +56,8 @@ export function maxStats(hero,roster,options,equipment,catalog,relicSet,accountS
    if(o.Class==='ShieldGenerationOnBattleStart')battleStartShieldRates.push(value);
   }
   switch(o.Class){
-   case 'WeaponDamageReduction': values.damageReduction+=magnitude(o,'DamageReduction',level);break;
+   case 'WeaponDamageReduction':
+   case 'RawDamageReductionAdd': values.damageReduction+=magnitude(o,'DamageReduction',level);break;
    case 'CriticalResistanceUp': values.criticalResistance+=magnitude(o,'CriticalResistance',level);break;
    case 'CriticalMultiplierScaleUp': values.criticalScale+=magnitude(o,'CriticalUp',level);break;
    case 'ElementalScale': if(o.Elemental===element)values.element+=magnitude(o,'ElementalScale',level);break;

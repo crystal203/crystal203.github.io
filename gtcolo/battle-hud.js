@@ -44,11 +44,12 @@ export function unitHealthLayers(unit) {
  return combined>1?{hp:1,shield:clamp(combined-1),overflow:true}:{hp,shield:combined,overflow:false};
 }
 
-export function leaderCooldown(unit, now) {
- const duration=unit.cooldownCycle?.cwp;
- if(!unit.leader||unit.hp<=0||!(duration>0))return null;
- const remaining=Math.max(0,unit.cooldowns.cwp-now);
- return {ratio:clamp(1-remaining/duration),remaining};
+export function leaderCooldown(unit) {
+ const cost=unit.weaponManaCost;
+ if(!unit.leader||unit.hp<=0||!(cost>0))return null;
+ const missing=cost-unit.weaponMana;
+ const remaining=missing<=0?0:unit.weaponManaRate>0?missing/unit.weaponManaRate:Infinity;
+ return {ratio:clamp(unit.weaponMana/cost),remaining};
 }
 
 function texture(atlas, name, tint) {
@@ -139,7 +140,7 @@ export function updateUnitHud(label,unit,now,fieldPosition,upperPosition,scale) 
  if(text.textContent!==hpText)text.textContent=hpText;
  if(text.title!==full){text.title=full;text.setAttribute('aria-label',`生命 ${full}`);}
  updateBuffIcons(label.querySelector('.unit-buffs'),unit,now);
- const canvas=label.querySelector('.unit-field-gauge'),parts=unitHealthLayers(unit),mana=leaderCooldown(unit,now);
+ const canvas=label.querySelector('.unit-field-gauge'),parts=unitHealthLayers(unit),mana=leaderCooldown(unit);
  const stamp=[unit.team,parts.hp,parts.shield,parts.overflow,mana?.ratio??-1,!!battleAtlas?.frames].join('/');
  if(fieldPaint.get(canvas)===stamp)return;
  fieldPaint.set(canvas,stamp);
@@ -186,7 +187,7 @@ export class BattleHud {
   }
  }
  update(game) {
-  const seconds=Math.max(0,Math.ceil(game.duration-game.time)),clock=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
+  const seconds=Math.ceil(game.remainingTime),clock=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
   if(this.clock.textContent!==clock)this.clock.textContent=clock;
   for(const [team,pane] of this.panes.entries()){
    const health=partyHealth(game.units,team),bar=pane.querySelector('.party-health'),fill=pane.querySelector('.party-fill');

@@ -175,11 +175,7 @@ export function onEquipmentDamage(game, owner, target, {equipmentProc=false}={})
    switch(spec.Class) {
     case 'HpRecoveryOnKill': game.heal(owner,owner,Math.round(owner.maxHp*magnitude(spec,'Recovery',level))); break;
     case 'ShieldGenerationOnKill': game.shield(owner,owner,owner.maxHp*magnitude(spec,'Generation',level)); break;
-    case 'ManaRecoveryOnKill': {
-     const refill=game.equipmentCatalog.manaPerSecond*(1+owner.stats.regen+game.buffValue(owner,'ManaRegenScale','Scale'));
-     owner.cooldowns.cwp=Math.max(time,owner.cooldowns.cwp-magnitude(spec,'Recovery',level)/refill);
-     break;
-    }
+    case 'ManaRecoveryOnKill': game.recoverWeaponMana(owner,magnitude(spec,'Recovery',level)); break;
     case 'BuffOnKill': {
      const buff=game.equipmentCatalog?.buffSpecs?.[spec.BuffId];
      if(buff) {

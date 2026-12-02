@@ -4,9 +4,9 @@ import {resolveFacing} from '/gtlibrary/gtfx/targeting.js';
 import {maxStats} from './stats.js';
 import {addEquipmentShield,battleStyleFor,consumeEquipmentShield,equipmentDamage,equipmentDebuffResistance,magnitude,onEquipmentDamage,pruneEquipmentShield,supportsShield,teamRelicOptions} from './equipment.js';
 import {applyPoisonAilment,applyPoisonBuff,clearPoisonAilment,tickPoisonAilment} from './ailment-poison.js';
-import {advanceShortDash,boundsDistance,findApproachPath,hasClearMovement,moveCharacter,moveFollowingCharacter,projectileContact,selectFleeDirection,steerAroundContact} from './movement.js';
+import {advanceShortDash,boundsDistance,characterSize,findApproachPath,hasClearMovement,hasClearProjectileLane,moveCharacter,moveFollowingCharacter,overlapsGraphArea,selectFleeDirection,steerAroundContact} from './movement.js';
 import {BattleRiskMap,gridCoordinate,riskPerAttack} from './risk-map.js';
-import {addBridgeDriverRoleCharge,applyRosterBattleLeave,applyRosterBattleStart,canUseRosterAction,chargeActionRange,normalUsesProjectile,rosterAction,selectRosterActionTarget,tickForestElfOption} from './roster-actions.js';
+import {addBridgeDriverRoleCharge,applyRosterBattleLeave,applyRosterBattleStart,arabelleStaminaCost,biancaWeaponFacing,canUseRosterAction,chargeActionRange,normalUsesProjectile,rosterAction,selectRosterActionTarget,tickForestElfOption} from './roster-actions.js';
 import {bethDarkBallOptionId} from './formation.js';
 const dist=(a,b)=>Math.hypot(a[0]-b[0],a[2]-b[2]);
 const normalize=v=>{const l=Math.hypot(v[0],v[2]);return l?[v[0]/l,0,v[2]/l]:[1,0,0];};
@@ -18,11 +18,14 @@ const noelHoldout='buff_gnome_doctor_role_0';
 const aggroFields={melee:'Melee',tanker:'Tanker',projectile:'Projectile',supporter:'Supporter'};
 const preference=(observer,target)=>observer.hero.spec[aggroFields[target.hero.spec.CoopClass]+'AggroModifier']??1;
 const buffClasses={SymbolAttackScale:'TotalAttackScale',SymbolDefenseScale:'DefenseScale'};
+const timedStackClasses=new Set(['StackableTotalAttackScale','StackableDefenseScale','StackableNormalSkillScale',
+ 'StackableSuperSkillScale','StackableCriticalMultiplierScale','StackableDefenseDamageScale']);
 const damageResistanceClasses=new Set(['DamageResistance','StackableDamageResistance']);
 const damageElementAliases={Basic:'None',Water:'Ice'};
 const actionDamageSources={basic:'Manual',role:'Role',cwp:'Super',support:'Support',myth:'Myth',equipment:'Option'};
 const defaultBattleSeed=20261130;
 const facingDirection={left:[-1,0,0],right:[1,0,0],front:[0,0,-1],back:[0,0,1]};
+const supportSearchArea={type:'Cylinder',Radius:7,Height:10};
 export function mixBattleSeed(value){
  value=Math.imul(value^(value>>>16),0x7feb352d);
  value=Math.imul(value^(value>>>15),0x846ca68b);
@@ -48,16 +51,19 @@ function optionIndex(native){
 const supportCanInterrupt=new Set(['basic','role','cwp']);
 const usesChargeState=u=>u.hero.ai?.Name?.startsWith('PartyMemberCharge:');
 const usesPersistentAttackState=u=>u.hero.ai?.Name?.startsWith('PartyMemberPersisten:');
+const usesStaminaAttackState=u=>u.hero.ai?.Name?.startsWith('PartyMemberProjectilePersistenV2:');
+const usesContinuousAttackState=u=>usesPersistentAttackState(u)||u.hero.ai?.Name?.startsWith('PartyMemberProjectilePersisten');
 const usesProjectileState=u=>usesPersistentAttackState(u)||usesChargeState(u)||u.hero.ai?.Name?.startsWith('PartyMemberProjectile');
 const usesSupportTriggerState=u=>u.hero.ai?.Name?.startsWith('PartyMemberSupportTrigger:');
 const usesMeleeTriggerState=u=>usesSupportTriggerState(u)||u.hero.ai?.Name?.startsWith('PartyMemberMeleeTrigger:');
 const canAct=(u,time)=>u.hp>0&&u.stunUntil<=time&&!(u.ailment?.until>time);
+const hasAttackStamina=u=>u.stamina>0&&u.staminaBreakElapsed==null;
 const isDebuff=(spec,level)=>spec.ClassName==='SilenceWeaponSkill'||Object.keys(spec).some(key=>
  !key.startsWith('Duration')&&/(Base|Add)$/.test(key)&&magnitude(spec,key.replace(/(Base|Add)$/,''),level)<0);
 
 export class Colosseum {
- constructor(roster,resources,options,{onEvent,onAction,onMovementBlocked,equipmentCatalog,accountBonuses=[{},{}],headless=false}={}){
-  Object.assign(this,{roster,resources,options,onEvent,onAction,onMovementBlocked,equipmentCatalog,accountBonuses,headless});this.rng=new UnityRand(defaultBattleSeed);this.state='formation';this.time=0;this.units=[];this.pending=[];this.sequence=0;this.duration=120;this.manual=false;this.bounds={minX:-8,maxX:8,minZ:-4,maxZ:4};this.buffIndexes=new WeakMap();
+ constructor(roster,resources,options,{onEvent,onAction,projectileEffects,onMovementBlocked,equipmentCatalog,accountBonuses=[{},{}],headless=false}={}){
+  Object.assign(this,{roster,resources,options,onEvent,onAction,projectileEffects,onMovementBlocked,equipmentCatalog,accountBonuses,headless});this.rng=new UnityRand(defaultBattleSeed);this.state='formation';this.time=0;this.timerElapsed=0;this.units=[];this.pending=[];this.sequence=0;this.duration=120;this.manual=false;this.bounds={minX:-8,maxX:8,minZ:-4,maxZ:4};this.buffIndexes=new WeakMap();
  }
  prepareFormation(placements){
   const relicSets=teamRelicOptions(placements,this.equipmentCatalog);
@@ -73,15 +79,17 @@ export class Colosseum {
  }
  reset(placements,seed,prepared){
   this.setSeed(seed);
-  this.time=0;this.pending=[];this.sequence=0;this.state='formation';this.winner=null;this.winnerHpRatio=null;this.supportReadyAt=[.5,.5];this.activeGraphs=new Set();this.riskMap=new BattleRiskMap();
+  this.time=0;this.timerElapsed=0;this.pending=[];this.sequence=0;this.state='formation';this.winner=null;this.winnerHpRatio=null;this.supportReadyAt=[.5,.5];this.activeGraphs=new Set();this.riskMap=new BattleRiskMap();
   this.fleePool=[];
   const formation=prepared??this.prepareFormation(placements);
   this.units=placements.map((p,i)=>{
    const {hero,resource,stats}=formation[i];
    const maxHp=this.roomHp(stats,p.leader);
    const stamina=hero.spec.Stamina;
-   return {id:i+1,...p,hero,resource,stats,maxHp,hp:maxHp,shield:0,position:p.position.slice(),origin:p.position.slice(),facing:p.facing??(p.team===0?'right':'left'),buffs:new Map(),gauges:{down:0,poison:0,aerial:0},ailment:null,combo:0,stamina,staminaMax:stamina,stunUntil:0,readyAt:0,action:null,cooldowns:{role:0,cwp:0,support:0},cooldownCycle:{cwp:0},holdoutHits:0,aggro:new Map(),targetId:null,metrics:{damage:0,shield:0},lastSpecial:-Infinity,passiveTime:-Infinity,usedThreshold:false};
+   return {id:i+1,...p,hero,resource,stats,maxHp,hp:maxHp,shield:0,position:p.position.slice(),origin:p.position.slice(),facing:p.facing??(p.team===0?'right':'left'),buffs:new Map(),gauges:{down:0,poison:0,aerial:0},ailment:null,combo:0,stamina,staminaMax:stamina,stunUntil:0,readyAt:0,action:null,cooldowns:{role:0,support:0},weaponMana:0,holdoutHits:0,aggro:new Map(),targetId:null,metrics:{damage:0,shield:0},lastSpecial:-Infinity,passiveTime:-Infinity,usedThreshold:false};
   });
+  this.fieldRegistrationOrder=0;
+  for(const unit of this.units)unit.fieldRegistrationOrder=++this.fieldRegistrationOrder;
   for(const team of new Set(this.units.map(u=>u.team))){
    const members=this.units.filter(u=>u.team===team),auras=new Map();
    for(const source of members)for(const [id,level]of Object.entries(source.stats.options)){
@@ -98,10 +106,9 @@ export class Colosseum {
     u.maxHp=u.hp=this.roomHp(u.stats,u.leader,this.buffValue(u,'HpScale','HpScale'));
     const skill=u.hero.weapon.skill,action=this.actionBy(u,'cwp');
     // The native display shows the unmodified cost divided by the base refill rate.
-    u.weaponManaCost=Number.isFinite(action?.ManaCostBase)?
-     action.ManaCostBase-(action.ManaCostAdd??0)*(skill.levels.at(-1)-1):skill.cooldown.at(-1)*this.baseManaRefill();
-    u.manaSpeed=this.manaSpeed(u);
-    u.cooldowns.cwp=u.cooldownCycle.cwp=this.cwpCooldown(u);
+    u.weaponManaCost=Math.fround(Number.isFinite(action?.ManaCostBase)?
+     action.ManaCostBase-(action.ManaCostAdd??0)*(skill.levels.at(-1)-1):skill.cooldown.at(-1)*this.baseManaRefill());
+    u.weaponManaRate=this.manaRefill(u);
    }
   }
   this.emit('reset');
@@ -165,11 +172,31 @@ export class Colosseum {
  }
  team(u){return this.units.filter(v=>v.team===u.team&&v.hp>0);}
  enemies(u){return this.units.filter(v=>v.team!==u.team&&v.hp>0);}
+ setUnitPosition(unit,position){
+  const previous=unit.position;
+  // Native Field.MoveInPartition removes and re-adds the moving body, including within a partition.
+  if(previous[0]!==position[0]||previous[1]!==position[1]||previous[2]!==position[2]){
+   unit.fieldRegistrationOrder=++this.fieldRegistrationOrder;
+  }
+  unit.position=position;
+ }
+ sortFieldSphereHits(hits,center,radius){
+  if(hits.length<2)return;
+  const scale=Math.fround(1/(this.bounds.partitionSize??10));
+  const partition=(coordinate,offset)=>Math.floor(Math.fround(Math.fround(Math.fround(coordinate)+Math.fround(offset))*scale));
+  const startX=partition(center[0],-radius),startZ=partition(center[2],-radius);
+  const firstX=unit=>Math.max(startX,partition(unit.position[0],-characterSize[0]/2));
+  const firstZ=unit=>Math.max(startZ,partition(unit.position[2],-characterSize[2]/2));
+  // GetFieldObjectsInRadius scans X then Z and keeps the first encounter of each body.
+  hits.sort((a,b)=>firstX(a)-firstX(b)||firstZ(a)-firstZ(b)||a.fieldRegistrationOrder-b.fieldRegistrationOrder);
+ }
  get(id){return Number.isInteger(id)?this.units[id-1]:undefined;}
+ arenaHeightAt(x,z){return this.bounds.floorHeights?.get(`${gridCoordinate(x)},${gridCoordinate(z)}`)??this.bounds.floorHeight??0;}
+ get remainingTime(){return Math.max(0,Math.fround(Math.fround(this.duration)-this.timerElapsed));}
  openingTargets(){
   // Use a separate set of locks so formation previews never prime the battle.
   const preview=Object.assign(Object.create(Colosseum.prototype),{time:0,
-   units:this.units.map(u=>({...u,targetId:null,aggro:new Map(),action:null,followPath:null,blockTarget:null}))});
+   units:this.units.map(u=>({...u,targetId:null,aggro:new Map(),action:null,followPath:null}))});
   return preview.units.map(u=>[u.id,preview.target(u)?.id]);
  }
  buffIndex(u){
@@ -222,11 +249,20 @@ export class Colosseum {
  chainHudTarget(leader){
   if(!leader||leader.hp<=0)return null;
   const party=this.team(leader),[facingX,,facingZ]=facingDirection[leader.facing];
-  const distance=enemy=>dist(leader.position,enemy.position);
-  const candidates=this.enemies(leader).filter(enemy=>distance(enemy)<=7&&party.some(u=>this.canChain(u,enemy)));
-  const inFront=enemy=>(enemy.position[0]-leader.position[0])*facingX+(enemy.position[2]-leader.position[2])*facingZ>=distance(enemy)*Math.SQRT1_2;
-  candidates.sort((a,b)=>Number(inFront(b))-Number(inFront(a))||distance(a)-distance(b));
-  return candidates[0]??null;
+  const [x,y,z]=leader.position,center=[x,y+characterSize[1]/2,z];
+  let target=null,nearest=Infinity,frontSelected=false;
+  for(const enemy of this.enemies(leader)){
+   if(!overlapsGraphArea(enemy.position,center,supportSearchArea)||!party.some(u=>this.canChain(u,enemy)))continue;
+   const dx=enemy.position[0]-x,dz=enemy.position[2]-z,distance=Math.hypot(dx,dz);
+   const inFront=dx*facingX+dz*facingZ>=distance*Math.SQRT1_2;
+   if(frontSelected&&!inFront)continue;
+   const preferFront=!frontSelected&&inFront&&distance<=supportSearchArea.Radius;
+   if(!preferFront&&distance>=nearest)continue;
+   target=enemy;
+   nearest=distance;
+   frontSelected||=preferFront;
+  }
+  return target;
  }
  chainCaster(leader,target){
   const party=this.team(leader);
@@ -250,22 +286,32 @@ export class Colosseum {
   if(added<=0)return;
   let entry=observer.aggro.get(source.id);
   if(!entry)observer.aggro.set(source.id,entry={value:0,at:this.time});
-  if(duration>0)(entry.temporary??=[]).push({value:added,expires:this.time+duration});
-  else{entry.value=Math.fround(entry.value+added);entry.at=this.time;}
+  if(duration>0){
+   (entry.temporary??=[]).push({value:added,expires:this.time+duration});
+   entry.temporaryValue=Math.fround((entry.temporaryValue??0)+added);
+  }else entry.value=Math.fround(entry.value+added);
+  entry.at=this.time;
  }
  aggroValue(observer,sourceId){
   const entry=observer.aggro.get(sourceId);
   if(!entry||!(this.get(sourceId)?.hp>0))return 0;
-  let value=entry.value;
-  for(const grant of entry.temporary??[])if(grant.expires>this.time)value=Math.fround(value+grant.value);
-  return value;
+  return Math.fround(entry.value+(entry.temporaryValue??0));
  }
  expireAggro(observer){
   for(const [id,entry] of observer.aggro){
    const source=this.get(id);
    if(!source||source.hp<=0){observer.aggro.delete(id);continue;}
-   if(entry.temporary)entry.temporary=entry.temporary.filter(grant=>grant.expires>this.time);
-   if(this.time-entry.at>5&&boundsDistance(observer.position,source.position)>8)entry.value=0;
+   const grants=entry.temporary;
+   for(let i=(grants?.length??0)-1;i>=0;i--){
+    const grant=grants[i];
+    if(grant.expires>this.time)continue;
+    entry.temporaryValue=Math.fround(entry.temporaryValue-grant.value);
+    grants.splice(i,1);
+   }
+   if(entry.value>0&&this.time-entry.at>5&&boundsDistance(observer.position,source.position)>8){
+    observer.aggro.delete(id);
+    continue;
+   }
    if(!entry.value&&!entry.temporary?.length)observer.aggro.delete(id);
   }
  }
@@ -296,9 +342,6 @@ export class Colosseum {
   };
   let strongest=current;
   for(const candidate of candidates)if(threat(candidate)>threat(strongest))strongest=candidate;
-  u.mostAggroTarget=threat(strongest)>0?strongest.id:null;
-  if(current&&u.blockTarget?.id===current.id&&u.blockTarget.aggro===u.mostAggroTarget)return current;
-  u.blockTarget=null;
   if(threat(strongest)>0){
    const gap=Math.fround(boundsDistance(u.position,strongest.position));
    const multiplier=Math.fround(gap<=5?1.1:1.3);
@@ -330,7 +373,6 @@ export class Colosseum {
  enterTargetIdle(u){
   if(!usesMeleeTriggerState(u))return;
   u.followPath=null;
-  u.blockTarget=null;
   u.targetSearchAt=this.time+(u.hero.ai.IdleTime??0);
  }
  cancelAction(u,reason){
@@ -353,25 +395,40 @@ export class Colosseum {
    this.shield(sender,u,amount,lifetime>=0?lifetime:undefined);
    return;
   }
-  if(spec.ClassName==='Poison'){applyPoisonBuff(this,u,sender,spec,level);return;}
+  if(spec.ClassName==='Poison')return applyPoisonBuff(this,u,sender,spec,level);
   const nativeDuration=(spec.Duration??spec.DurationBase??0)+(spec.DurationAdd||0)*level;
   const lifetime=duration??nativeDuration;
   if(isDebuff(spec,level)&&lifetime>=0){
    // DamageResistanceBuff and DefenseScaleBuff share the negative-defense category.
    const type=damageResistanceClasses.has(spec.ClassName)||magnitude(spec,'DefenseScale',level)<0?'Defense':magnitude(spec,'AttackScale',level)<0?'Attack':null;
-   const equipment=type?equipmentDebuffResistance(u,type):0;
-   const chance=1-(1-equipment)*(1-this.buffValue(u,'DebuffResistanceScale','Scale'));
-   if(chance>=1||chance>0&&this.rng.nextFloat()<chance)return;
+   if(this.resistsDebuff(u,type))return;
   }
-  const key=spec.BuffGroup||name,old=u.buffs.get(key),cap=spec.StackCap||1,stack=Math.min(cap,(old?.stacks||0)+1);
+  const key=spec.BuffGroup||name,previous=u.buffs.get(key),old=previous?.expires>this.time?previous:null;
+  const expires=lifetime<0?Infinity:this.time+lifetime;
   // Same native group uses the strongest magnitude; refresh duration.
   const strength=s=>Math.max(...Object.entries(s).filter(([k,v])=>/(Base|Add)$/.test(k)&&typeof v==='number').map(([,v])=>Math.abs(v)),0);
-  const chosen=old&&old.expires>this.time&&strength(old.spec)>strength(spec)?old.spec:spec;
-  u.buffs.set(key,{spec:chosen,name:chosen.Name,stacks:stack,level,preBattle,
-   senderId:chosen===spec?sender.id:old.senderId,expires:lifetime<0?Infinity:this.time+lifetime});
+  const chosen=old&&strength(old.spec)>strength(spec)?old.spec:spec;
+  const instance={spec:chosen,name:chosen.Name,stacks:Math.min(chosen.StackCap||1,(old?.stacks||0)+1),level,preBattle,
+   senderId:chosen===spec?sender.id:old.senderId,expires};
+  if(timedStackClasses.has(chosen.ClassName)){
+   // Native TryStack queues each application, including applications above StackCap.
+   const sameStack=old?.name===chosen.Name&&old.senderId===instance.senderId;
+   const queue=sameStack?old.stackExpirations??[]:[];
+   while(queue[0]<this.time)queue.shift();
+   queue.push(expires);
+   if(sameStack)instance.level=old.level;
+   instance.stackExpirations=queue;
+   instance.stacks=Math.min(chosen.StackCap||1,queue.length);
+  }
+  u.buffs.set(key,instance);
   if(name===noelHoldout)u.holdoutHits=0;
   this.emit('buff',{unit:u.id,name});
   return true;
+ }
+ resistsDebuff(u,type){
+  const equipment=type?equipmentDebuffResistance(u,type):0;
+  const chance=1-(1-equipment)*(1-this.buffValue(u,'DebuffResistanceScale','Scale'));
+  return chance>=1||chance>0&&this.rng.nextFloat()<chance;
  }
  buffValue(u,cls,field,element){
   let value=0;
@@ -389,16 +446,36 @@ export class Colosseum {
  }
  recovery(u){return u.stats.recovery*(1+this.buffValue(u,'RecoveryScale','RecoveryScale'));}
  baseManaRefill(){return this.equipmentCatalog?.manaPerSecond??10;}
- manaSpeed(u){return Math.max(.01,1+u.stats.regen+this.buffValue(u,'ManaRegenScale','Scale'));}
- manaRefill(u){return this.baseManaRefill()*this.manaSpeed(u);}
- cwpCooldown(u){return u.weaponManaCost/this.manaRefill(u);}
- refreshCwp(u){
-  const speed=this.manaSpeed(u);
-  if(speed===u.manaSpeed)return;
-  const remaining=Math.max(0,u.cooldowns.cwp-this.time);
-  u.cooldowns.cwp=this.time+remaining*u.manaSpeed/speed;
-  u.cooldownCycle.cwp=this.cwpCooldown(u);
-  u.manaSpeed=speed;
+ manaSpeed(u){return Math.fround(Math.fround(1+this.buffValue(u,'ManaRegenScale','Scale'))+Math.fround(u.stats.regen));}
+ manaRefill(u){return Math.fround(this.baseManaRefill()*this.manaSpeed(u));}
+ cwpCooldown(u){
+  const rate=this.manaRefill(u);
+  return rate>0?u.weaponManaCost/rate:Infinity;
+ }
+ recoverWeaponMana(u,amount){
+  u.weaponMana=Math.max(0,Math.min(u.weaponManaCost,Math.fround(u.weaponMana+Math.fround(amount))));
+ }
+ updateWeaponMana(u,dt){
+  if(u.weaponMana>=u.weaponManaCost)return;
+  const base=this.baseManaRefill(),speed=this.manaSpeed(u);
+  u.weaponManaRate=Math.fround(base*speed);
+  // CharacterStatsBehaviour.UpdateMana multiplies base refill by frame time before applying the current rate.
+  const gain=Math.min(Math.fround(Math.fround(base*Math.fround(dt))*speed),Math.fround(u.weaponManaCost-u.weaponMana));
+  if(gain>0)this.recoverWeaponMana(u,gain);
+ }
+ updateStamina(u,dt){
+  const broken=u.staminaBreakElapsed!=null;
+  if(!broken&&u.stamina>=u.staminaMax)return;
+  const {staminaBreakTime,staminaRefillPerSecond}=this.roster.battleConstants;
+  const frame=Math.fround(dt);
+  if(broken)u.staminaBreakElapsed=Math.fround(u.staminaBreakElapsed+frame);
+  const action=u.action;
+  if(!canAct(u,this.time)||broken&&u.staminaBreakElapsed<staminaBreakTime||
+     action?.blocksStaminaRecovery&&this.time+1e-9<action.end)return;
+  // CharacterStatsBehaviour clears the break on an eligible update that starts at full stamina.
+  if(u.stamina>=u.staminaMax){u.staminaBreakElapsed=null;return;}
+  const gain=Math.fround(staminaRefillPerSecond*frame);
+  u.stamina=Math.min(u.staminaMax,Math.fround(u.stamina+gain));
  }
  attackScale(u){
   const element=this.buffValue(u,'ElementalAttackScale','AttackScale',u.hero.spec.ElementalType);
@@ -471,7 +548,16 @@ export class Colosseum {
  damage(u,t,event,kind){
   const type=event.damageType||'Melee',downfall=type==='Downfall',dot=type==='DotDamage'||downfall;
   const sourceType=event.damageSourceType??actionDamageSources[kind];
-  if(!t||t.team===u.team||t.hp<=0||!dot&&!event.continueAfterDeath&&u.hp<=0||[...t.buffs.values()].some(b=>b.expires>this.time&&b.spec.ClassName==='NoDamage'))return 0;
+  if(!t||t.team===u.team||t.hp<=0||!dot&&!event.continueAfterDeath&&u.hp<=0)return 0;
+  const nativeElement=u.hero.spec.ElementalType,nativeOther=t.hero.spec.ElementalType;
+  const element=damageElementAliases[nativeElement]??nativeElement,other=damageElementAliases[nativeOther]??nativeOther;
+  let ignoreDamage=false,defenseDamageScale=0;
+  for(const {spec,level,stacks,expires} of t.buffs.values()){
+   if(expires<=this.time)continue;
+   if(spec.ClassName==='NoDamage')ignoreDamage=true;
+   if(spec.ClassName==='StackableDefenseDamageScale'&&(spec.Elemental==='All'||spec.Elemental===element))
+    defenseDamageScale=Math.fround(defenseDamageScale+Math.fround(magnitude(spec,'DefenseScale',level)*stacks));
+  }
   pruneEquipmentShield(t,this.time);
   const field=type==='Melee'?'Melee':'Projectile';
   const gear=equipmentDamage(this,u,t);
@@ -482,36 +568,31 @@ export class Colosseum {
   const supportCritical=sourceType==='Support'?this.buffValue(u,'SupportCritical','Critical')/100:0;
   const crit=Math.min(1,this.critical(u)+supportCritical-critResistance/100),critical=!dot&&(event.forceCritical||this.rng.nextFloat()<crit);
   const criticalScale=gear.criticalScale+this.buffValue(u,'CriticalMultiplierScale','CriticalScale');
-  const nativeElement=u.hero.spec.ElementalType,nativeOther=t.hero.spec.ElementalType;
-  const element=damageElementAliases[nativeElement]??nativeElement,other=damageElementAliases[nativeOther]??nativeOther;
   const affinity=1-(this.roster.elementalResistance[other]?.[element]??0)/100;
   const elemental=affinity*(1-this.buffValue(t,'DamageResistance','Resistance',element)/100);
   const skill=event.skipActionScale?1:this.actionDamageScale(u,kind);
   const hitAilment=t.ailment?.kind,ailmentBonus=hitAilment==='down'&&type==='Melee'||hitAilment==='aerial'&&type==='Projectile'?1.5:1;
   const attack=event.useRawAttack?u.stats.attack:u.stats.dps;
   const raw=attack*modifier*this.attackScale(u)*channelAttack*this.passiveModifiers(u,t).attack*elemental*skill*ailmentBonus*gear.attack*(critical?2+criticalScale:1);
-  const resistance=dot?equipmentDebuffResistance(t,downfall?'Downfall':'Poison'):0;
-  const protection=this.passiveModifiers(t,u).defense*gear.defense*(1-resistance);
-  const adjusted=downfall?t.maxHp*modifier*(1-resistance):(raw*100/(100+defense)-gear.flat)*protection;
-  const amount=Math.max(0,Math.trunc(adjusted)),absorbed=Math.min(t.shield,amount);
+  const protection=this.passiveModifiers(t,u).defense*gear.defense;
+  const reductionScale=this.roster.colosseum.ReductionModifier??1;
+  const fixedReduction=reductionScale===0?0:(gear.flat+this.buffValue(t,'DamageReduction','DamageReduction'))*reductionScale;
+  const adjusted=downfall?Math.trunc(Math.fround(Math.fround(t.maxHp)*Math.fround(modifier))):
+   (raw*100/(100+defense)-fixedReduction)*Math.fround(Math.max(0,1-defenseDamageScale))*protection;
+  const amount=ignoreDamage?0:Math.max(0,Math.trunc(adjusted)),absorbed=Math.min(t.shield,amount);
   consumeEquipmentShield(t,absorbed);
   t.shield-=absorbed;t.hp=Math.max(0,t.hp-amount+absorbed);u.metrics.damage+=amount;
   this.addAggro(u,t,amount);
   if(t.hero.key==='forestelf')t.forestElfBuffAt=this.time+this.option(t,'special').RequireTime;
   this.emit('damage',{unit:t.id,source:u.id,amount,critical,damageType:type,damageSourceType:sourceType});
   if(t.hp>0&&event.ailment)this.applyAilment(t,event.ailment,event.forceAilment,event.ailmentRatio??1,u);
-  if(t.hp>0&&event.stun>0&&(event.stunFactor??0)>(t.hero.spec.StunDefense??0)&&!(t.ailment?.until>this.time)){
-   if(!(t.stunUntil>this.time)){
-    t.stunAt=this.time;
-    this.cancelAction(t,'stun');
-    t.readyAt=this.time;
-    t.attackWindow=0;
-    this.stopFleeing(t);
-    t.moving=false;
-   }
-   t.stunUntil=Math.max(t.stunUntil,this.time+event.stun);
+  if(t.hp>0&&!t.pendingAilment&&event.stun>0&&(event.stunFactor??0)-(t.hero.spec.StunDefense??0)>=1&&!(t.ailment?.until>this.time)){
+   if(t.stunUntil>this.time)t.stunUntil=Math.max(t.stunUntil,this.time+event.stun);
+   else t.pendingStun=event.stun;
   }
   if(t.hp===0){
+   t.pendingAilment=null;
+   t.pendingStun=null;
    t.death={at:this.time};
    this.cancelAction(t,'death');
    applyRosterBattleLeave(this,t);
@@ -592,23 +673,42 @@ export class Colosseum {
   const gauge=Math.fround((info.gauge??0)*ratio);
   const incoming=force?gauge:Math.fround(gauge*Math.fround(1-this.ailmentResistance(t,kind)));
   t.gauges[kind]=Math.fround(t.gauges[kind]+incoming);
-  if(t.gauges[kind]>=100){
-   t.gauges[kind]=0;
-   t.ailment={kind,at:this.time,until:this.time+this.roster.battleConstants.commonAilmentDuration,source:u.id,facing:t.facing};
-   t.stunUntil=Math.max(t.stunUntil,t.ailment.until);
-   this.cancelAction(t,kind);
-   t.refreshTarget=true;t.followPath=null;
-   t.attackWindow=0;this.stopFleeing(t);t.moving=false;
-   if(kind==='poison')applyPoisonAilment(this,t,u,info);
-   if(t.hero.key==='legendaryhero'){
-    const special=this.option(t,'special');
-    for(const ally of this.team(t))this.buff(ally,special.OnAilmentBuffName,t);
-   }
-   for(const rie of this.team(t).filter(v=>v.hero.key==='summerrie')){
-    for(const ally of this.team(rie))this.buff(ally,this.option(rie,'special').BuffName,rie);
-   }
-   this.emit('ailment',{unit:t.id,kind,source:u.id});
+  if(!(t.gauges[kind]>=100))return;
+  t.gauges[kind]=0;
+  if(kind==='poison')applyPoisonAilment(this,t,u,info);
+  t.pendingAilment={kind,source:u.id};
+ }
+ enterPendingAilment(t){
+  const pending=t.pendingAilment;
+  if(!pending)return;
+  const {kind,source}=pending;
+  t.pendingAilment=null;
+  t.ailment={kind,at:this.time,until:this.time+this.roster.battleConstants.commonAilmentDuration,source,facing:t.facing};
+  t.stunUntil=Math.max(t.stunUntil,t.ailment.until);
+  this.cancelAction(t,kind);
+  t.refreshTarget=true;t.followPath=null;
+  t.attackWindow=0;this.stopFleeing(t);t.moving=false;
+  if(t.hero.key==='legendaryhero'){
+   const special=this.option(t,'special');
+   for(const ally of this.team(t))this.buff(ally,special.OnAilmentBuffName,t);
   }
+  for(const rie of this.team(t).filter(v=>v.hero.key==='summerrie')){
+   for(const ally of this.team(rie))this.buff(ally,this.option(rie,'special').BuffName,rie);
+  }
+  this.emit('ailment',{unit:t.id,kind,source});
+ }
+ enterPendingStun(t){
+  const duration=t.pendingStun;
+  if(!duration)return;
+  t.pendingStun=null;
+  if(t.ailment?.until>this.time)return;
+  t.stunAt=this.time;
+  t.stunUntil=this.time+duration;
+  this.cancelAction(t,'stun');
+  t.readyAt=this.time;
+  t.attackWindow=0;
+  this.stopFleeing(t);
+  t.moving=false;
  }
  emit(type,detail){this.onEvent?.({type,time:this.time,...detail});}
  schedule(at,fn){
@@ -622,45 +722,51 @@ export class Colosseum {
  context(u,target){
   const n=u.resource.native,ordered=[target,...this.enemies(u).filter(e=>e!==target)],origin=u.position.slice();
   const seed=this.seedActions?mixBattleSeed(this.seed+Math.imul(this.sequence+1,0x9e3779b9)):defaultBattleSeed;
+  const groundPosition=([x,,z])=>[x,this.arenaHeightAt(x+origin[0],z+origin[2])-origin[1],z];
   const nativeOptions=n.heroOptionIds[u.hero.spec.Name];
   const optionIds=[...(u.hero.key==='invaderknight'&&u.bethDarkBall===false?nativeOptions.filter(id=>id!==bethDarkBallOptionId):nativeOptions),
    ...n.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]].optionIds];
-  return {native:n,ownerId:u.id,isLeader:u.leader,ownerElement:u.hero.spec.ElementalType,hpRatio:u.hp/u.maxHp,maxHp:u.maxHp,maxHpById:Object.fromEntries(this.units.map(e=>[e.id,e.maxHp])),buffStacks:Object.fromEntries([...u.buffs.values()].map(b=>[b.name,b.stacks])),targetPosition:relative(target.position,origin),secondaryTargets:ordered.slice(1).map(e=>relative(e.position,origin)),targetIds:ordered.map(e=>e.id),targetElements:ordered.map(e=>e.hero?.spec.ElementalType),targetHpRatios:ordered.map(e=>e.hp/e.maxHp),direction:target.id===null?u.facing:resolveFacing('auto',target.position,origin),stamina:u.stamina,optionIds,allies:this.team(u).filter(e=>e!==u).map(e=>({combatId:e.id,position:relative(e.position,origin),elementalType:e.hero.spec.ElementalType,isLeader:e.leader,hpRatio:e.hp/e.maxHp})),activeBuffs:[...u.buffs.values()].filter(b=>b.expires>this.time).map(b=>b.name),skillLevel:u.hero.weapon.skill.levels.at(-1),attackToDps:1,seed,headless:this.headless,exclusiveWeapon:true};
+  return {native:n,ownerId:u.id,isLeader:u.leader,ownerElement:u.hero.spec.ElementalType,hpRatio:u.hp/u.maxHp,maxHp:u.maxHp,maxHpById:Object.fromEntries(this.units.map(e=>[e.id,e.maxHp])),buffStacks:Object.fromEntries([...u.buffs.values()].map(b=>[b.name,b.stacks])),targetPosition:relative(target.position,origin),secondaryTargets:ordered.slice(1).map(e=>relative(e.position,origin)),targetIds:ordered.map(e=>e.id),targetElements:ordered.map(e=>e.hero?.spec.ElementalType),targetHpRatios:ordered.map(e=>e.hp/e.maxHp),direction:target.id===null?u.facing:resolveFacing('auto',target.position,origin),stamina:u.stamina,optionIds,allies:this.team(u).filter(e=>e!==u).map(e=>({combatId:e.id,position:relative(e.position,origin),elementalType:e.hero.spec.ElementalType,isLeader:e.leader,hpRatio:e.hp/e.maxHp})),activeBuffs:[...u.buffs.values()].filter(b=>b.expires>this.time).map(b=>b.name),skillLevel:u.hero.weapon.skill.levels.at(-1),attackToDps:1,seed,headless:this.headless,exclusiveWeapon:true,groundPosition};
  }
  perform(u,kind,force=false,target=null){
   const canInterrupt=kind==='support'&&supportCanInterrupt.has(u.action?.kind)||
-   kind==='cwp'&&u.action?.kind==='basic'&&usesPersistentAttackState(u);
+   (kind==='role'||kind==='cwp')&&u.action?.persistentEnded;
   const interrupted=canInterrupt?u.action:null;
   if(u.hp<=0||u.action&&!interrupted||!force&&!canAct(u,this.time))return false;
   if(kind==='myth')return false;
-  if(kind!=='basic'&&!force&&this.time+1e-9<u.cooldowns[kind])return false;
+  if(!force&&(kind==='cwp'?u.weaponMana<u.weaponManaCost:kind!=='basic'&&this.time+1e-9<u.cooldowns[kind]))return false;
   if(kind==='cwp'&&!u.leader&&!force)return false;
   if(kind==='cwp'&&this.hasSilence(u)&&!force)return false;
+  const extraRound=kind==='basic'&&this.dabinExtraRound(u);
+  const continuing=kind==='basic'&&this.isPersistentAttack(u);
+  const startsStaminaAttack=kind==='basic'&&!force&&!continuing&&usesStaminaAttackState(u);
+  const chargeAttack=kind==='basic'&&usesChargeState(u);
+  if(kind==='basic'&&!startsStaminaAttack&&
+     (continuing&&!force&&u.persistentInputEnded||!extraRound&&!hasAttackStamina(u)))return false;
   const explicitTarget=target,locked=target??this.target(u);
   const source=this.actionBy(u,kind);if(!locked||!source)return false;
   if(kind==='role'&&source.Role==='Charge'&&u.roleUses===0&&!force)return false;
   if(kind==='support'&&!force&&(!this.canChain(u,locked)||this.partyChainActive(this.team(u))))return false;
-  // PersistenState.IsAvailableBattleAction checks the firing lane for role actions too.
-  const checkFiringLane=kind==='basic'&&usesProjectileState(u)||kind==='role'&&usesPersistentAttackState(u);
+  // The AI tests the lane before handing control to the persistent action.
+  const checkFiringLane=!continuing&&(kind==='basic'&&usesProjectileState(u)||
+   (kind==='role'||kind==='cwp')&&(usesContinuousAttackState(u)||usesChargeState(u)));
   if(checkFiringLane&&!force&&!this.canAimProjectile(u,locked,u.position))return false;
   const a={...source};
   const mythIds=Array.isArray(a.MythOptionId)?a.MythOptionId:[a.MythOptionId];for(const id of mythIds){const row=this.optionById(u,id);if(row)Object.assign(a,row,{Name:source.Name});}
   if(source.Name==='ManualSummerAndroid')a.ModifierBase=source.ModifierBase*(1+(this.optionById(u,source.MythOptionId)?.ModifierBase??0));
-  const extraRound=kind==='basic'&&this.dabinExtraRound(u);
   if(extraRound)Object.assign(a,this.optionById(u,320596),this.option(u,'special'),{Name:source.Name,StaminaPerAction:0});
   const graph=u.resource.native.graphs[a.GraphName];
-  const continuing=kind==='basic'&&u.hero.ai?.IsMovingAttack&&u.attackWindow>this.time;
   if(!graph&&!force&&!continuing&&!canUseRosterAction(this,u,locked,kind,a))return false;
   target=force&&explicitTarget?explicitTarget:selectRosterActionTarget(this,u,kind,a,locked);
+  if(kind==='role'&&u.hero.key==='fireharpy')target=null;
   // Native search without a match appends the current facing without a target.
   target??={id:null,position:u.position,hp:0,maxHp:1};
   const options=this.context(u,target);
+  if(kind==='cwp'&&u.hero.key==='succubusnoble')options.direction=biancaWeaponFacing(this,u,a);
+  options.manualControl=this.manual&&u.team===0;
   options.damageSourceType=actionDamageSources[kind];
   if(extraRound)options.dabinExtraRound=true;
-  if(kind==='basic'&&usesChargeState(u)){
-   const {ChargeMinDelay:min,ChargeMaxDelay:max}=u.hero.ai;
-   options.chargeDuration=min+(max-min)*this.rng.nextFloat();
-  }
+  if(chargeAttack)options.chargePhase='hold';
   options.characterStamina=u.hero.spec.Stamina;options.breakAttack=u.stamina<=(a.StaminaPerAction||0);
   options.characterDps=this.aggroDps(u);
   options.characterMaxHp=Math.trunc(u.stats.rawHp*(1+this.buffValue(u,'HpScale','HpScale')));
@@ -675,8 +781,23 @@ export class Colosseum {
    options.initialVariables={is_holdout:holdout};
   }
   if(graph&&!force&&!continuing&&!graphActionHittable(graph,u.resource.index,{...options,action:a}))return false;
+  if(chargeAttack&&!force&&!continuing){
+   const {ChargeMinDelay:min,ChargeMaxDelay:max}=u.hero.ai;
+   u.chargeLimit=Math.fround(min+(max-min)*this.rng.nextFloat());
+   this.beginPersistentAttack(u,u.chargeLimit);
+   u.followPath=null;
+   return true;
+  }
+  if(startsStaminaAttack){
+   // BeginBattleAction arms the action. Its next update attempts the first shot.
+   this.beginPersistentAttack(u,u.hero.ai.AttackLifeTime);
+   u.persistentInputEnded=!hasAttackStamina(u);
+   u.followPath=null;
+   return true;
+  }
   let module;
-  if(graph){module=interpretActionGraph(graph,u.resource.index,{...options,action:a});module.id=kind;}
+  const projectileWalls=graph&&this.bounds.walls?.map(w=>({...w,center:relative(w.center,u.position)}));
+  if(graph){module=interpretActionGraph(graph,u.resource.index,{...options,action:a,projectileWalls,liveProjectileEffects:!!this.projectileEffects});module.id=kind;}
   else module=this.luaModule(u,kind,a,options,target);
   if(!module||!Number.isFinite(module.actor.end))throw Error('原生动作未能生成：'+a.Name);
   if(interrupted)this.cancelAction(u,kind);
@@ -686,18 +807,26 @@ export class Colosseum {
   const controlsMovement=release?.controlsMovement??!module.movementRelease;
   u.facing=options.direction;
   const runtimeDash=!!graph&&module.graphTrace.events.some(event=>event.type==='PlayDash');
-  const activeAction=u.action={kind,source:a,module,start,end:start+end,origin,token,targetId:target.id,motion:[0,0,0],controlsMovement,runtimeDash,
-   dash:module.dash?{...module.dash}:null};
+  const runtimeGraphMove=graph?.nodes.some(node=>/\.(ExecuteLerpMove|ExcuteInstantMove)$/.test(node.$type));
+  const activeAction=u.action={kind,source:a,module,start,end:start+end,origin,token,targetId:target.id,motion:[0,0,0],controlsMovement,runtimeDash,runtimeGraphMove,
+   passCharacterCollision:module.passCharacterCollision};
+  if(chargeAttack)activeAction.charge={elapsed:0,level:1,reverse:!!u.chargeReverse,forced:force};
   u.readyAt=start+end;
   if(kind==='basic'){
-   u.combo++;u.stamina=module.graphTrace?.stamina?.after??u.stamina;
-   if(movingAttack&&!force&&!(u.attackWindow>start))u.attackWindow=start+Math.max(end,u.hero.ai.AttackLifeTime);
+   u.combo++;
+   const remaining=Math.fround(module.graphTrace?.stamina?.after??u.stamina);
+   activeAction.blocksStaminaRecovery=remaining<u.stamina;
+   if(u.stamina>0&&remaining===0){
+    u.staminaBreakElapsed=0;
+    if(continuing&&usesStaminaAttackState(u))u.persistentInputEnded=true;
+    this.emit('reload',{unit:u.id});
+   }
+   u.stamina=remaining;
+   if(movingAttack&&!force&&!continuing)this.beginPersistentAttack(u,Math.max(end,u.hero.ai.AttackLifeTime));
   }else{u.attackWindow=0;this.stopFleeing(u);}
   if(kind==='cwp'){
-   const cooldown=this.cwpCooldown(u);
-   u.manaSpeed=this.manaSpeed(u);
-   u.cooldownCycle.cwp=cooldown;
-   u.cooldowns.cwp=start+cooldown;
+   this.recoverWeaponMana(u,-u.weaponManaCost);
+   u.weaponManaRate=this.manaRefill(u);
   }
   else if(kind==='support'){
    u.cooldowns.support=start+(a.Cooltime??a.CoolTime??20);
@@ -718,12 +847,16 @@ export class Colosseum {
   }
   const apply=event=>{
    if(event.type==='AttackRangeEnd')this.riskMap.remove(u,event.id);
-   if(u.hp<=0)return;const t=this.get(event.target)??u;
+   if(u.hp<=0&&!event.continueAfterDeath)return;const t=this.get(event.target)??u;
    if(event.type==='AttackRangeUpdate')this.riskMap.update(u,event.id,event.grids,event.value);
    if(event.type==='ApplyDamage')this.damage(u,t,event,kind);
    if(event.type==='ApplyBuff'&&t.hp>0)this.buff(t,event.name,u,event.level);
    if(event.type==='RemoveBuff')for(const[k,b]of u.buffs)if(b.name===event.name)u.buffs.delete(k);
    if(event.type==='ApplyHeal')this.heal(u,t,event.amount);
+   if(event.type==='ApplyPartyRecoveryShield'){
+    const amount=this.recovery(u)*event.multiplier;
+    for(const ally of this.team(u))this.shield(u,ally,amount);
+   }
    if(event.type==='ApplyAggro'&&event.target!=null)this.addAggro(u,t,event.amount,true,event.duration);
    if(event.type==='PublishTriggerOption'&&event.optionId===320677&&u.hero.key==='gnomedoctor'){
     const amount=this.recovery(u)*this.option(u,'special').HealMultiplier;
@@ -741,19 +874,28 @@ export class Colosseum {
    if(event.type==='PublishSyncAction'&&event.actionName==='GraphRole:BridgeDriver')
     addBridgeDriverRoleCharge(this,u,event.info.integers?.[0]??0);
    if(event.type==='ChangeCrashBehaviour'&&u.action?.token===token)u.action.passCharacterCollision=event.passCharacters;
+   if(event.type==='ChangeSupportCrashBehaviour'&&u.action?.token===token)u.action.supportCrashBehaviour=event.behaviour;
   };
   if(graph){
-   const walls=this.bounds.walls?.map(w=>({...w,center:relative(w.center,origin)}));
    const live={position:id=>{const body=this.get(id);return body?.hp>0?relative(body.position,origin):null;},
+    moveOwner:(position,moveType)=>{
+     if(u.hp>0&&u.action===activeAction){
+      const destination=position.map((value,axis)=>value+origin[axis]);
+      this.setUnitPosition(u,moveType.split(',').some(flag=>flag.trim()==='IgnoreCrash')?destination:moveCharacter(u,destination,this.units,this.bounds));
+     }
+     return relative(u.position,origin);
+    },
     hasBuff:(id,name)=>this.get(id)?.hp>0&&this.hasBuff(this.get(id),name),
     buffStack:(id,name)=>[...(this.get(id)?.buffs.values()??[])].find(buff=>buff.name===name&&buff.expires>this.time)?.stacks??0,
-    cancelled:()=>activeAction.cancelled,
+    cancelled:()=>activeAction.cancelled||u.hp<=0,
+    ownerDead:()=>u.hp<=0,
+    projectileEffects:this.projectileEffects?.(u,origin,start,options),
     dispatchStageOption:id=>id===310695&&u.hero.key==='bridge_messenger'||id===320698&&u.hero.key==='bridge_driver'||
      u.hero.key==='secondbishop'&&[310689,320689].includes(id),
-    walls,
+    walls:projectileWalls,
     onEvents:entries=>entries.forEach(apply)};
-   const runner=runActionGraph(graph,u.resource.index,{...options,action:a,modifierScale:()=>this.actionDamageScale(u,kind),live,headless:true});
-   this.activeGraphs.add({u,runner,start,frame:-1});
+   const runner=runActionGraph(graph,u.resource.index,{...options,action:a,modifierScale:()=>this.actionDamageScale(u,kind),live,headless:true,liveProjectileEffects:!!this.projectileEffects});
+   this.activeGraphs.add({runner,start,frame:-1});
   }else{
    for(const event of module.graphTrace?.events||[])this.schedule(start+Math.max(0,event.time),()=>{
     if(activeAction.cancelled)return;
@@ -778,11 +920,7 @@ export class Colosseum {
   if(u.hero.key==='gnomedoctor'&&kind==='support'){
    events.push({time:a.AttackTiming,type:'ApplyDamage',target:target.id,modifier:a.TotalDpsMult,
     damageType:a.BaseDamageType,ailment:{kind:a.Connect,gauge:100},forceAilment:true});
-   this.schedule(this.time+a.Duration,()=>{
-    if(u.hp<=0)return;
-    const amount=this.recovery(u)*a.HealMultiplier;
-    for(const ally of this.team(u))this.shield(u,ally,amount);
-   });
+   events.push({time:a.Duration,type:'ApplyPartyRecoveryShield',multiplier:a.HealMultiplier});
   }
   module.graphTrace={events,stamina:{before:u.stamina,after:u.stamina}};return module;
  }
@@ -792,37 +930,42 @@ export class Colosseum {
   const modules=u.resource.modules(supportsShield(u.hero)?{...options,shield:!!u.stats.shieldItem}:options);
   let prefix=options.dabinExtraRound?'basic-bonus':kind==='basic'?`basic-${u.combo%comboLength+1}`:kind;
   if(kind==='basic'&&u.hero.key==='villainredhood'){
-   const magazine=u.resource.native.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]].magazineSize;
-   prefix=u.stamina<=u.staminaMax/magazine+1e-6?'basic-2':this.time>=(u.launcherEnhancedAt??0)?'basic-enhanced':'basic-1';
+   prefix=u.stamina<=arabelleStaminaCost?'basic-2':this.time>=(u.launcherEnhancedAt??0)?'basic-enhanced':'basic-1';
   }
-  if(kind==='basic'&&usesChargeState(u)){
-   const enhanced=this.hasBuff(u,this.optionById(u,20350350).RoleBuffName),reverse=u.combo%2?'reverse-':'';
-   const level=options.chargeDuration>=.6?'lv2':'lv1';
+  if(options.chargePhase){
+   const enhanced=options.chargeEnhanced??this.hasBuff(u,this.optionById(u,20350350).RoleBuffName),reverse=u.chargeReverse?'reverse-':'';
+   const level=options.chargePhase==='hold'?'full':`lv${options.chargeLevel}`;
    prefix=`basic-charge-${enhanced?'enhanced-':''}${reverse}${level}`;
   }
   const visual=modules.find(m=>m.id===prefix)||modules.find(m=>m.id===kind)||modules.find(m=>m.id.startsWith(kind+'-'));
   if(!visual)throw Error('缺少原生 Lua 表现：'+prefix);
   const module={...visual,actor:structuredClone(visual.actor),tracks:visual.tracks.map(t=>({...t,link:{...t.link}}))};
-  if(kind==='basic'&&visual.chargeState){
-   const original=visual.chargeState.chargeDuration,delay=options.chargeDuration-original;
-   const shift=t=>t>=original?t+delay:t*options.chargeDuration/original;
-   module.actor.end+=delay;
-   module.duration+=delay;
-   for(const clip of module.actor.clips){clip.start=shift(clip.start);if(clip.end!=null)clip.end=shift(clip.end);}
-   for(const track of module.tracks){
-    track.link.delay=shift(track.link.delay);
-    track.link.fxEnd=shift(track.link.fxEnd);
-    if(track.link.motionPath)track.link.motionPath=track.link.motionPath.map(point=>({...point,time:shift(point.time)}));
+  if(options.chargePhase&&visual.chargeState){
+   const split=visual.chargeState.chargeDuration,holding=options.chargePhase==='hold';
+   module.actor.clips=module.actor.clips.filter(clip=>holding?clip.start<split:clip.start>=split);
+   module.tracks=module.tracks.filter(track=>holding?track.link.delay<split:track.link.delay>=split);
+   if(holding){
+    for(const clip of module.actor.clips)if(clip.end===split)clip.end=module.actor.end;
+    for(const track of module.tracks)if(track.link.fxEnd===split)track.link.fxEnd=module.actor.end;
+   }else{
+    module.actor.end-=split;
+    for(const clip of module.actor.clips){clip.start-=split;if(clip.end!=null)clip.end-=split;}
+    for(const {link} of module.tracks){
+     link.delay-=split;link.fxEnd-=split;
+     if(link.motionPath)link.motionPath=link.motionPath.map(point=>({...point,time:point.time-split}));
+    }
    }
+   module.actor.graphPath=[{time:0,position:[0,0,0]}];
+   module.duration=Math.max(module.actor.end,...module.tracks.map(track=>track.link.fxEnd));
   }
   return module;
  }
- canAimProjectile(u,target,from,blockers){
+ canAimProjectile(u,target,from,following=false){
   const ai=u.hero.ai;
   if(ai.IsBlockedByWall===false)return true;
-  blockers??=ai.IsPenetrating||usesChargeState(u)?[]:this.enemies(u).filter(enemy=>enemy!==target);
-  const start=[from[0],from[1]+.375,from[2]],end=[target.position[0],target.position[1]+.375,target.position[2]];
-  return !projectileContact(start,end,blockers,{HitBoxWidth:0},this.bounds.walls);
+  if(following&&hasClearMovement(u,from,target.position,[],this.bounds))return true;
+  // IsProjectileBlockedBetween uses the caster's horizontal box and an Obstacle mask.
+  return hasClearProjectileLane(from,target.position,this.bounds.walls,ai.IsPenetrating,following?.05:.125);
  }
  moveForRange(u,target,dt,scale=1){
   const ai=u.hero.ai;
@@ -830,16 +973,17 @@ export class Colosseum {
   const aiRange=projectile?(ai?.MaxTargetDistance||5):ai?.MinTargetDistance??.1;
   // Before the first stamina shot, the graph can require a closer position
   // than the AI state's outer following radius.
-  const staminaGraph=ai?.Name?.startsWith('PartyMemberProjectilePersistenV2:')&&!this.isPersistentAttack(u)
+  const staminaGraph=usesStaminaAttackState(u)&&!this.isPersistentAttack(u)
    ?u.resource.native.graphs[this.actionBy(u,'basic')?.GraphName]:null;
-  const firingRange=usesChargeState(u)?chargeActionRange(this,u):graphActionBoundsRange(staminaGraph);
-  const useBounds=!projectile||firingRange!=null;
+  const chargeRange=usesChargeState(u)?chargeActionRange(this,u):undefined;
+  const graphRange=graphActionBoundsRange(staminaGraph);
+  const firingRange=chargeRange??graphRange;
+  const useBounds=chargeRange==null&&(!projectile||graphRange!=null);
   const distanceToTarget=useBounds?position=>boundsDistance(position,target.position):position=>dist(position,target.position);
   const distance=distanceToTarget(u.position);
   const range=firingRange??aiRange;
   const from=u.position;
-  const blockers=projectile&&!ai.IsPenetrating&&!usesChargeState(u)?this.enemies(u).filter(enemy=>enemy!==target):[];
-  const canAim=position=>!projectile||this.canAimProjectile(u,target,position,blockers);
+  const canAim=position=>!projectile||this.canAimProjectile(u,target,position,true);
   if(distance<=range+(firingRange==null?1e-5:0)&&canAim(from)){u.followPath=null;return false;}
   const direction=normalize(relative(target.position,from));
   const approach=from.map((value,axis)=>value+direction[axis]*Math.max(0,distance-range));
@@ -869,15 +1013,15 @@ export class Colosseum {
    requested=pointAt(below);
   }
   const collision={};
-  u.position=moveFollowingCharacter(u,requested,this.units,this.bounds,collision);
+  this.setUnitPosition(u,moveFollowingCharacter(u,requested,this.units,this.bounds,collision));
   const blocker=collision?.hit?.unit;
   if(blocker&&dist(requested,u.position)>1e-5){
    this.onMovementBlocked?.({time:this.time,unit:u.id,blocker:blocker.id,target:target.id,mode:'follow',requested,
     from,position:u.position,blockerPosition:blocker.position});
-   if(blocker!==target&&!this.attackBeforeChangingBlockedTarget(u,target)){
-    // MoveBlockedEvent may feed a hostile character to IsMoveBlockTarget after the sweep.
+   if(blocker.id!==u.targetId&&!this.attackBeforeChangingBlockedTarget(u,target)){
+    // A successful IsMoveBlockTarget immediately enters normal follow for the new target.
     this.selectTarget(u,blocker,'movementBlocked');
-    u.blockTarget={id:blocker.id,aggro:u.mostAggroTarget??null};
+    u.followPath={target:blocker.id,range:null,retryAt:this.time,points:[]};
    }
   }
   u.moving=dist(from,u.position)>1e-5;
@@ -942,13 +1086,60 @@ export class Colosseum {
   if(!next){u.reposition=null;return false;}
   const drive=normalize(relative(next,from));
   const step=Math.min(dist(from,next),dt*this.moveSpeed(u,'RepositionDash',scale));
-  u.position=moveCharacter(u,from.map((value,axis)=>value+drive[axis]*step),this.units,this.bounds);
+  this.setUnitPosition(u,moveCharacter(u,from.map((value,axis)=>value+drive[axis]*step),this.units,this.bounds));
   u.moving=dist(from,u.position)>1e-5;
   if(dist(u.position,next)<1e-5)phase.next++;
   if(u.moving&&!u.action)u.facing=resolveFacing('auto',next,from);
   return true;
  }
- isPersistentAttack(u){return u.attackWindow>this.time||(u.attackWindow>0&&u.action?.kind==='basic');}
+ isPersistentAttack(u){
+  return u.attackWindow>0&&(usesContinuousAttackState(u)||u.attackWindow>this.time||u.action?.kind==='basic');
+ }
+ beginPersistentAttack(u,duration){
+  u.attackWindow=this.time+duration;
+  u.attackElapsed=0;
+  u.persistentInputEnded=false;
+ }
+ endPersistentAttack(u,refreshTarget){
+  u.attackWindow=0;
+  u.readyAt=this.time;
+  u.followPath=null;
+  if(refreshTarget)u.refreshTarget=true;
+  this.stopFleeing(u);
+  if(u.action?.kind==='basic')u.action.persistentEnded=true;
+ }
+ updateChargeAttack(u,dt){
+  const action=u.action,charge=action?.charge;
+  if(!action){
+   const locked=this.get(u.targetId);
+   if(this.isPersistentAttack(u)&&locked?.hp>0)this.perform(u,'basic',false,locked);
+   return;
+  }
+  if(!charge||!canAct(u,this.time))return;
+  charge.elapsed=Math.fround(charge.elapsed+Math.fround(dt));
+  if(!action.persistentEnded){
+   action.module.updateChargeAim();
+   if(charge.elapsed>=Math.fround(action.source.ChargeDurations[1]))charge.level=2;
+   if(!charge.forced||charge.elapsed<action.source.MaxChargeDuration)return;
+  }
+  const release=action.module.releaseCharge(charge.elapsed,charge.level);
+  u.facing=resolveFacing('auto',release.direction,[0,0,0]);
+  action.charge=null;
+  action.start=this.time;
+  action.end=this.time+action.source.AttackDuration;
+  action.origin=u.position.slice();
+  action.motion=[0,0,0];
+  action.targetId=release.target?.id??null;
+  action.controlsMovement=true;
+  action.dash=release.dash;
+  if(!this.headless){
+   const options={...this.context(u,release.target??{id:null,position:u.position,hp:0,maxHp:1}),direction:u.facing,
+    chargePhase:'release',chargeLevel:charge.level,chargeEnhanced:release.enhanced};
+   action.module=this.visualLuaModule(u,'basic',options);
+   this.onAction?.(u,action.module,options);
+  }
+  u.chargeReverse=!charge.reverse;
+ }
  stopFleeing(u){
   if(!u.fleePhase)return;
   if(!u.fleePhase.backMove)this.fleePool.push(u.fleePhase);
@@ -989,7 +1180,7 @@ export class Colosseum {
   if(!phase.direction||!phase.direction[0]&&!phase.direction[2]){u.moving=false;return true;}
   const step=this.moveSpeed(u,phase.backMove?null:'IsDashFleeing',scale)*dt;
   const goal=from.map((value,axis)=>value+phase.direction[axis]*step);
-  u.position=moveCharacter(u,goal,this.units,this.bounds);
+  this.setUnitPosition(u,moveCharacter(u,goal,this.units,this.bounds));
   u.moving=dist(from,u.position)>1e-5;
   if(u.moving&&!u.action&&!phase.backMove)u.facing=resolveFacing('auto',goal,from);
   return true;
@@ -997,6 +1188,12 @@ export class Colosseum {
  tick(dt){
   if(this.state!=='running')return;this.time+=dt;
   for(const u of this.units){
+   for(const buff of u.buffs.values()){
+    const queue=buff.stackExpirations;
+    if(!queue||!(queue[0]<this.time))continue;
+    while(queue[0]<this.time)queue.shift();
+    buff.stacks=Math.min(buff.spec.StackCap||1,queue.length);
+   }
    if(u.fleePhase){
     if(u.fleeUntil<=this.time||!canAct(u,this.time)||!this.isPersistentAttack(u))this.stopFleeing(u);
     // OnUpdateFrame advances the direction timer before checking CanControlCharacter.
@@ -1011,10 +1208,10 @@ export class Colosseum {
    const frame=Math.floor((this.time-graph.start)*60+1e-6);
    while(graph.frame<frame){
     graph.frame++;
-    if(graph.u.hp<=0||graph.runner.next().done){this.activeGraphs.delete(graph);break;}
+    if(graph.runner.next().done){this.activeGraphs.delete(graph);break;}
    }
   }
-  for(const u of this.units)if(u.hp>0)tickPoisonAilment(this,u);
+  for(const u of this.units)if(u.hp>0)tickPoisonAilment(this,u,dt);
   for(const u of this.units){
    if(u.hp<=0)continue;
    pruneEquipmentShield(u,this.time);
@@ -1026,16 +1223,21 @@ export class Colosseum {
     if(u.roleUses<role.UseCount)u.roleRechargeAt+=role.CoolTime;
     else u.roleRechargeAt=null;
    }
-   this.refreshCwp(u);
+   this.updateWeaponMana(u,dt);
    if(u.ailment?.until<=this.time)u.ailment=null;
+   this.enterPendingAilment(u);
+   this.enterPendingStun(u);
+   this.updateStamina(u,dt);
+   if(usesChargeState(u))this.updateChargeAttack(u,dt);
    u.moving=false;
    if(u.action){
-    const a=u.action,elapsed=this.time-a.start,path=a.runtimeDash?null:a.module.actor.graphPath,dash=a.dash;
+    const a=u.action,elapsed=this.time-a.start,path=a.runtimeDash||a.runtimeGraphMove?null:a.module.actor.graphPath;
+    // Lua routines can construct or reorient the dash at their own action frame.
+    const dash=a.dash??a.module.dash;
     const p=path?sampleGraphPath(path,Math.min(elapsed,a.module.actor.end)):[0,0,0];
     const base=[a.origin[0]+p[0],0,a.origin[2]+p[2]];
-    u.position=moveCharacter(u,[base[0]+a.motion[0],0,base[2]+a.motion[2]],this.units,this.bounds);
+    if(!a.runtimeGraphMove)this.setUnitPosition(u,moveCharacter(u,[base[0]+a.motion[0],0,base[2]+a.motion[2]],this.units,this.bounds));
     if(dash?.distance>0&&elapsed>=dash.delay&&elapsed-dt<dash.delay+dash.duration){
-     a.passCharacterCollision=dash.passCharacters;
      const progress=Math.max(0,Math.min(1,(elapsed-dash.delay)/dash.duration));
      const distance=dash.distance*(1-(1-progress)**2);
      // ShortDashState integrates the current speed and keeps the prior integral after impact.
@@ -1043,13 +1245,12 @@ export class Colosseum {
      dash.integratedDistance=distance;
      if(step>0){
       const collision={},from=u.position,[dx,,dz]=dash.direction;
-      u.position=advanceShortDash(u,dash,step,this.units,this.bounds,collision);
+      this.setUnitPosition(u,advanceShortDash(u,dash,step,this.units,this.bounds,collision));
       const blocker=collision.hit?.unit;
       if(blocker&&collision.hit.time<1)this.onMovementBlocked?.({time:this.time,unit:u.id,blocker:blocker.id,
        target:a.targetId,mode:'shortDash',from,requested:[from[0]+dx*step,from[1],from[2]+dz*step],
        position:u.position,blockerPosition:blocker.position});
      }
-     a.passCharacterCollision=false;
     }
     if(this.time+1e-9<a.end){
      const target=this.get(u.targetId)??this.get(a.targetId);
@@ -1062,7 +1263,7 @@ export class Colosseum {
     }
     u.action=null;
     if(a.kind==='role'&&u.hero.key==='bridge_driver')u.roleHitWindowEnd=this.time;
-    const persistentShot=a.kind==='basic'&&u.attackWindow>this.time;
+    const persistentShot=a.kind==='basic'&&this.isPersistentAttack(u);
     if(!persistentShot)u.refreshTarget=true;
    this.enterTargetIdle(u);
     u.readyAt=this.time+(persistentShot?0:u.hero.ai?.WaitingAttackTime||0);
@@ -1072,17 +1273,35 @@ export class Colosseum {
   for(const u of this.units){
    if(!canAct(u,this.time))continue;
    if(this.manual&&u.team===0)continue;
-   if(u.action){
-    // PersistenState.CheckAttackingException resets the current basic attack
-    // as soon as GetSuperBattleAction can provide the leader's weapon skill.
-    if(u.leader&&u.action.kind==='basic'&&usesPersistentAttackState(u)&&this.time+1e-9>=u.cooldowns.cwp&&!this.hasSilence(u)){
-     const locked=this.get(u.targetId);
-     this.perform(u,'cwp',false,locked?.hp>0?locked:null);
+   const weaponReady=u.leader&&u.weaponMana>=u.weaponManaCost&&!this.hasSilence(u);
+   const persistent=this.isPersistentAttack(u);
+   if(persistent&&usesChargeState(u)){
+    const targetLost=this.get(u.targetId)?.hp<=0;
+    const expired=u.attackElapsed>u.chargeLimit;
+    if(expired||targetLost||weaponReady){
+     this.endPersistentAttack(u,expired||targetLost);
+     continue;
     }
-    continue;
    }
-   const persistent=u.attackWindow>this.time;
-   const repositioning=this.reposition(u,dt);
+   if(persistent&&usesContinuousAttackState(u)){
+    const locked=this.get(u.targetId);
+    const targetLost=locked?locked.hp<=0:usesPersistentAttackState(u);
+    const staminaAttack=usesStaminaAttackState(u),staminaReady=hasAttackStamina(u);
+    if(staminaAttack&&locked?.hp>0&&!staminaReady)u.persistentInputEnded=true;
+    const lifetime=Math.fround(u.hero.ai.AttackLifeTime);
+    const expired=u.attackElapsed>lifetime&&(!staminaAttack||!u.action);
+    const recovered=staminaAttack&&locked?.hp>0&&u.persistentInputEnded&&staminaReady&&!u.action&&
+     u.attackElapsed>Math.fround(lifetime*Math.fround(.3));
+    const role=u.hero.ai.IsAttackingExceptionRoleAction&&this.roleAction(u);
+    const hitChargeReady=role?.Role==='HitCharge'&&this.time>=u.cooldowns.role&&(u.roleCharge??0)>=role.UseCount;
+    if(targetLost||expired||recovered||weaponReady||hitChargeReady){
+     // ResetAction ends persistent input. A successful higher priority action can cancel the current shot.
+     this.endPersistentAttack(u,targetLost||expired||recovered);
+     continue;
+    }
+   }
+   if(u.action&&!u.action.persistentEnded)continue;
+   const repositioning=!u.action&&this.reposition(u,dt);
    if(repositioning&&!persistent)continue;
    const target=this.target(u);if(!target)continue;
    if(this.time<u.readyAt){
@@ -1091,8 +1310,8 @@ export class Colosseum {
    }
    if(u.hero.key==='gnomedoctor'&&this.time>=u.cooldowns.role&&this.noelRoleAvailable(u,this.roleAction(u))){this.perform(u,'role',false,target);continue;}
    if(u.hero.key!=='gnomedoctor'&&this.roleAction(u)&&this.time>=u.cooldowns.role&&this.perform(u,'role',false,target))continue;
-   if(u.leader&&this.time+1e-9>=u.cooldowns.cwp&&!this.hasSilence(u)&&this.perform(u,'cwp',false,target))continue;
-   if(u.stamina<=0&&!this.dabinExtraRound(u)){const basic=this.actionBy(u,'basic'),duration=basic.ActionDuration;u.stamina=u.staminaMax;u.attackWindow=0;u.readyAt=this.time+Math.max(0,this.roster.battleConstants.staminaBreakTime-duration)+u.staminaMax/this.roster.battleConstants.staminaRefillPerSecond;this.emit('reload',{unit:u.id});continue;}
+   if(weaponReady&&this.perform(u,'cwp',false,target))continue;
+   if(u.action)continue;
    const attackWhileFollowing=!persistent&&(usesPersistentAttackState(u)||usesChargeState(u));
    if(attackWhileFollowing&&this.perform(u,'basic',false,target))continue;
    // Native melee and support trigger states test regular actions during normal follow.
@@ -1108,12 +1327,19 @@ export class Colosseum {
    }
    // Native GraphStaminaBattleAction is updated independently of the AI movement substate.
    const moving=repositioning||this.fleeCloseTarget(u,target,dt)||this.moveForRange(u,target,dt);
-   if(attackWhileFollowing||regularAttackWhileFollowing||moving&&!persistent)continue;
+   if(attackWhileFollowing||regularAttackWhileFollowing||persistent&&usesChargeState(u)||moving&&!persistent)continue;
    this.perform(u,'basic',false,this.get(u.targetId)??target);
   }
   const alive=[0,1].map(t=>this.units.some(u=>u.team===t&&u.hp>0));
-  for(const u of this.units)if(u.hp>0)this.expireAggro(u);
-  if(!alive[0]||!alive[1]||this.time>=this.duration)this.finish();
+  for(const u of this.units)if(u.hp>0){
+   if(u.attackWindow>0&&(usesContinuousAttackState(u)||usesChargeState(u)))u.attackElapsed=Math.fround(u.attackElapsed+Math.fround(dt));
+   this.expireAggro(u);
+  }
+  if(!alive[0]||!alive[1]){this.finish();return;}
+  // InGameTimer checks the previous elapsed value before advancing or publishing the completion alarm.
+  const limit=Math.fround(this.duration);
+  if(this.timerElapsed>=limit){this.timerElapsed=limit;this.finish();return;}
+  this.timerElapsed=Math.fround(this.timerElapsed+Math.fround(dt));
  }
  finish(){
   const health=[0,1].map(team=>{
@@ -1128,6 +1354,8 @@ export class Colosseum {
   for(const u of this.units)if(u.hp>0){
    this.cure(u);
    u.ailment=null;
+   u.pendingAilment=null;
+   u.pendingStun=null;
    u.stunAt=null;
    u.stunUntil=this.time;
    u.moving=false;
