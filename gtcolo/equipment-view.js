@@ -53,7 +53,14 @@ function relicSetText(row,catalog) {
 
 let itemAtlas;
 async function itemIcon(canvas,icon) {
- itemAtlas??=Promise.all([fetch('/gtlibrary/gtatlas/assets/items.json').then(r=>r.json()),GTResources.image('/gtlibrary/gtatlas/assets/items.png')]);
+ itemAtlas??=Promise.all([
+  GTResources.fetch('/gtlibrary/gtatlas/assets/items.json').then(response=>{
+   if(!response.ok)throw Error('物品图集索引读取失败：HTTP '+response.status);
+   if(response.headers.get('content-type')?.includes('text/html'))throw Error('物品图集索引返回了 HTML');
+   return response.json();
+  }),
+  GTResources.image('/gtlibrary/gtatlas/assets/items.png')
+ ]).catch(error=>{itemAtlas=null;throw error;});
  const [data,image]=await itemAtlas;
  const frame=data.frames[icon]?.frame;
  if(!frame||!canvas.isConnected)return;
