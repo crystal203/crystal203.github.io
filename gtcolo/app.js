@@ -1,5 +1,5 @@
 import {Colosseum,ailmentNames} from './combat.js';
-import {NativeView,graphicsModes,loadResources} from './native-view.js';
+import {NativeView,loadActionResources,loadResources} from './native-view.js';
 import {resultDelay} from './battle-presentation.js';
 import {formationCellAt,initialFormation,loadFormation,placeFormationMember,readFormationGrid,reorderFormation,saveFormation} from './formation.js';
 import {maxStats} from './stats.js';
@@ -16,8 +16,8 @@ import {bindHeroPicker,heroAiLabel,heroLabels,heroLevelLabel} from './hero-picke
 const $=s=>document.querySelector(s);
 const [roster,options,equipmentCatalog]=await Promise.all(['roster','options','equipment'].map(name=>fetch(`data/${name}.json`).then(r=>r.json())));
 const bonusGroups=accountBonusSchema(roster,options);
-const graphicsControl=$('#graphics-mode'),graphicsKey='gtcolo.graphics';
-graphicsControl.value=graphicsModes.find(mode=>mode===localStorage.getItem(graphicsKey))??'full';
+const graphicsControl=$('#graphics-mode');
+graphicsControl.value='portrait';
 const randomSeedControl=$('#random-seed'),randomSeedKey='gtcolo.random-seed';
 randomSeedControl.checked=localStorage.getItem(randomSeedKey)==='1';
 randomSeedControl.onchange=()=>localStorage.setItem(randomSeedKey,randomSeedControl.checked?'1':'0');
@@ -37,9 +37,13 @@ aggroButton.onclick=()=>{
 const targetingOverlay=$('#formation-targeting');
 const bethDarkBall=$('#beth-dark-ball');
 const openHeroPicker=bindHeroPicker($('#hero-picker'),roster.heroes,portrait,replaceHero);
-bindBatchDialog($('#batch-dialog'),$('#batch-open'),()=>ready?{
- roster,options,equipmentCatalog,resources,snapshot:{placements,accountBonuses:game.accountBonuses,bounds:game.bounds},
-}:null);
+bindBatchDialog($('#batch-dialog'),$('#batch-open'),async()=>{
+ if(!ready)return null;
+ const battleResources=new Map(game.units.map(u=>[u.key,u.resource]));
+ const snapshot={placements:structuredClone(placements),accountBonuses:game.accountBonuses,bounds:game.bounds};
+ await loadActionResources(battleResources.values());
+ return {roster,options,equipmentCatalog,resources:battleResources,snapshot};
+});
 bindTeamPresets($('#team-preset-dialog'),$('#team-presets'),{
  heroes:roster.heroes,catalog:equipmentCatalog,
  getFormation:()=>ready&&game.state==='formation'?{placements,team:game.get(selected).team}:null,
@@ -282,8 +286,8 @@ function changeOrder(offset){
  updateFormationControls();
 }
 let portraitData;
-async function portrait(canvas,h){
- portraitData??=Promise.all([
+function loadPortraitAtlas(){
+ return portraitData??=Promise.all([
   GTResources.fetch('/gtlibrary/gtatlas/assets/portraits.json').then(response=>{
    if(!response.ok)throw Error('头像图集索引读取失败：HTTP '+response.status);
    if(response.headers.get('content-type')?.includes('text/html'))throw Error('头像图集索引返回了 HTML');
@@ -291,7 +295,9 @@ async function portrait(canvas,h){
   }),
   GTResources.image('/gtlibrary/gtatlas/assets/portraits.png')
  ]).catch(error=>{portraitData=null;throw error;});
- const[data,image]=await portraitData,entry=data.frames[h.spec.Name]||data.frames[h.appearance??h.profile.sourceResource]||data.frames[h.spec.Name.replace('_myth','')];if(!entry)return;
+}
+async function portrait(canvas,h){
+ const[data,image]=await loadPortraitAtlas(),entry=data.frames[h.spec.Name]||data.frames[h.appearance??h.profile.sourceResource]||data.frames[h.spec.Name.replace('_myth','')];if(!entry)return;
  const f=entry.frame,ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;ctx.drawImage(image,f.x,f.y,f.w,f.h,0,0,80,80);
 }
 async function reset(){
@@ -327,7 +333,6 @@ graphicsControl.onchange=async()=>{
  try{
   await view.setGraphics(next,game.units);
   expireNumbers(Infinity);
-  localStorage.setItem(graphicsKey,next);
  }catch(error){
   graphicsControl.value=previous;
   try{await view.setGraphics(previous,game.units);toast('切换画面失败：'+error.message);}
@@ -336,11 +341,23 @@ graphicsControl.onchange=async()=>{
  ready=true;graphicsControl.disabled=false;$('#reset').disabled=false;$('#again').disabled=false;$('#loading').hidden=true;
  updateFormationControls();
 };
-$('#start').onclick=()=>{
+$('#start').onclick=async()=>{
  if(!ready||game.state!=='formation')return;
+ $('#start').disabled=true;
+ const actions=game.units.map(u=>u.resource);
+ if(actions.some(resource=>!resource.index)){
+  ready=false;graphicsControl.disabled=true;$('#reset').disabled=true;
+  updateFormationControls();$('#loading').hidden=false;progress('读取原生对局动作…');
+  try{await loadActionResources(actions);}
+  catch(error){$('#start').disabled=false;toast('对局动作读取失败：'+error.message);return;}
+  finally{
+   ready=true;graphicsControl.disabled=false;$('#reset').disabled=false;$('#loading').hidden=true;
+   updateFormationControls();
+  }
+ }
  const seed=randomSeedControl.checked?crypto.getRandomValues(new Uint32Array(1))[0]:undefined;
  game.start(seed);updateFormationControls();$('#phase').textContent='战斗中';
- $('#start').disabled=true;$('#pause').disabled=false;$('#hint').hidden=true;
+ $('#pause').disabled=false;$('#hint').hidden=true;
 };
 $('#order-earlier').onclick=()=>changeOrder(-1);
 $('#order-later').onclick=()=>changeOrder(1);
@@ -465,7 +482,8 @@ function appendOpeningBonuses(host,u){
 $('#close-dialog').onclick=()=>$('#character-dialog').close();
 function fail(error){console.error(error);ready=false;$('#loading').hidden=false;$('#loading strong').textContent='加载中断';progress(error.message);toast(error.message);}
 async function boot(){
- view=new NativeView($('#world'),$('#unit-hud'),resources,progress,portrait,graphicsControl.value);await view.init();
+ view=new NativeView($('#world'),$('#unit-hud'),resources,progress,portrait,graphicsControl.value);
+ await Promise.all([view.init(),loadPortraitAtlas()]);
  formationGrids=readFormationGrid(view.doc);placements=initialFormation(roster.heroes,formationGrids,loadFormation());
  const savedGear=loadStoredGear(equipmentCatalog);
  for(const p of placements)p.equipment=normalizeEquipment(savedGear[`${p.team}:${p.key}`],equipmentCatalog,roster.heroes.find(h=>h.key===p.key));

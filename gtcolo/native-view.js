@@ -1,8 +1,4 @@
 import * as THREE from '/gtlibrary/vendor/three.module.js';
-import {FxRuntime} from '/gtlibrary/gtfx/core.js';
-import {FxCharacterPlayer} from '/gtlibrary/gtfx/character-player.js';
-import {FxActionPlayer} from '/gtlibrary/gtfx/action-player.js';
-import {actionModules} from '/gtlibrary/gtfx/action-modules.js';
 import {loadMapRuntime} from '/gtlibrary/gtmap/load-map.js';
 import {resolveFacing} from '/gtlibrary/gtfx/targeting.js';
 import {screenMeshCoverage} from '/gtlibrary/gtfx/screen-viewport.js?arena-cover=3';
@@ -12,7 +8,6 @@ import {bindUnitHud,createUnitHud,updateUnitHud} from './battle-hud.js';
 import {battleStyleFor} from './equipment.js';
 import {completeCombatPlans} from './native-combat-resources.js';
 
-export const graphicsModes=['full','no-effects','portrait'];
 const get=async url=>{const r=await GTResources.fetch(url);if(!r.ok)throw Error(`${url} HTTP ${r.status}`);return r.json();};
 const directions={left:[-1,0,0],right:[1,0,0],front:[0,0,-1],back:[0,0,1]};
 const ailmentIcons={down:'actbtn_combo_ic_down',poison:'actbtn_combo_ic_poison',aerial:'actbtn_combo_ic_air'};
@@ -26,20 +21,31 @@ const maxCanvasPixels=2500000;
 const textureLoadOptions={loadImage:url=>GTResources.image(url),textureConcurrency:6};
 let sharedBuffs;
 export async function loadResources(heroes,progress,resources){
- for(const h of heroes){
-  if(resources.has(h.key))continue;
-  progress('读取 '+h.name+' 原生动作与特效…');
-  const[source,index]=await Promise.all([get(`/gtlibrary/gtfx/assets/native-characters/${h.key}.json`),get(`/gtlibrary/gtfx/assets/characters/${h.key}.json`)]);
+ const missing=heroes.filter(hero=>!resources.has(hero.key));
+ if(missing.length)progress('读取阵容原生战斗数据…');
+ await Promise.all(missing.map(async h=>{
+  const source=await get(`/gtlibrary/gtfx/assets/native-characters/${h.key}.json`);
   const native=completeCombatPlans(h.key,source);
   if(!native.buffs)native.buffs=await (sharedBuffs??=get('/gtlibrary/gtfx/assets/native-source/buffs.json').catch(error=>{sharedBuffs=null;throw error;}));
-  const resource={native,index,hero:h};
-  resource.modules=(extra={})=>actionModules(h.key,index,{appearance:h.appearance??h.spec.Name,heroAppearance:h.spec.Name,weapon:h.profile.weaponByAppearance[h.spec.Name],profile:{...native.profile,defaultSkin:h.spec.Name,nativeStyle:h.battleStyle},direction:'right',targetPosition:[3,0,0],...extra},native,{[h.key]:native.plans});
+  const resource={native,hero:h};
+  let pending;
+  resource.loadActions=()=>pending??=Promise.all([
+   get(`/gtlibrary/gtfx/assets/characters/${h.key}.json`),
+   import('/gtlibrary/gtfx/action-modules.js'),
+  ]).then(([index,{actionModules}])=>{
+   resource.modules=(extra={})=>actionModules(h.key,index,{appearance:h.appearance??h.spec.Name,heroAppearance:h.spec.Name,weapon:h.profile.weaponByAppearance[h.spec.Name],profile:{...native.profile,defaultSkin:h.spec.Name,nativeStyle:h.battleStyle},direction:'right',targetPosition:[3,0,0],...extra},native,{[h.key]:native.plans});
+   resource.index=index;
+  }).catch(error=>{pending=null;throw error;});
   resources.set(h.key,resource);
- }
+ }));
+}
+
+export function loadActionResources(resources){
+ return Promise.all(Array.from(new Set(resources),resource=>resource.loadActions()));
 }
 
 export class NativeView {
- constructor(host,hud,resources,progress,drawPortrait,mode='full'){Object.assign(this,{host,hud,resources,progress,drawPortrait,mode});this.actors=new Map();this.pools=new Map();this.presets=new Map();this.effects=new Set();this.characterCaches=new Map();this.screenScene=new THREE.Scene();this.screenCamera=new THREE.OrthographicCamera(-4.6,4.6,4.6,-4.6,.01,100);this.screenCamera.position.z=10;this.screenCamera.lookAt(0,0,0);this.screenCamera.userData.screenEffectFit='stretch';}
+ constructor(host,hud,resources,progress,drawPortrait,mode='portrait'){Object.assign(this,{host,hud,resources,progress,drawPortrait,mode});this.actors=new Map();this.pools=new Map();this.presets=new Map();this.effects=new Set();this.characterCaches=new Map();this.screenScene=new THREE.Scene();this.screenCamera=new THREE.OrthographicCamera(-4.6,4.6,4.6,-4.6,.01,100);this.screenCamera.position.z=10;this.screenCamera.lookAt(0,0,0);this.screenCamera.userData.screenEffectFit='stretch';}
  get fullEffects(){return this.mode==='full';}
  async init(){
   const{runtime,doc}=await loadMapRuntime(this.host,'colosseum_arena',{onProgress:this.progress});this.map=runtime;this.doc=doc;runtime.videoBridge.manual();
@@ -76,6 +82,12 @@ export class NativeView {
  }
  async loadPresets(){
   if(this.presets.size)return;
+  const [{FxRuntime},{FxActionPlayer}]=await Promise.all([
+   import('/gtlibrary/gtfx/core.js'),
+   import('/gtlibrary/gtfx/action-player.js'),
+  ]);
+  this.FxRuntime=FxRuntime;
+  this.FxActionPlayer=FxActionPlayer;
   const pools=[];
   try{
    for(const url of [deathFxUrl,commonFxUrl]){
@@ -95,7 +107,7 @@ export class NativeView {
   if(this.pools.has(key))return;
   const resource=this.resources.get(key),renderer=this.renderer;
   this.progress('加载 '+resource.hero.name+' 原生贴图…');
-  const pool=new FxRuntime(renderer.domElement,{renderer,manageRenderer:false});
+  const pool=new this.FxRuntime(renderer.domElement,{renderer,manageRenderer:false});
   const effects=resource.index.effects.filter(e=>!e.unavailable);
   const base=new URL('/gtlibrary/gtfx/assets/characters/'+key+'.json',location.href);
   try{await pool.load(resource.index,p=>GTResources.url(p,base),{effect:effects,...textureLoadOptions});}
@@ -166,18 +178,21 @@ export class NativeView {
   this.releaseCharacters(this.mode==='portrait'?null:keys);
   this.releaseEffects(this.fullEffects?keys:null);
   if(this.fullEffects){
+   this.progress('读取阵容原生特效图集…');
+   await loadActionResources(units.map(u=>u.resource));
    await this.loadPresets();
    for(const key of keys)await this.loadPool(key);
   }
   this.map.setEnvironment(this.fullEffects);
   this.staticMapDirty=true;
   this.renderer.setClearColor(0x151923,1);
+  const characterPlayer=this.mode==='portrait'?null:await import('/gtlibrary/gtfx/character-player.js');
   for(const u of units){
    const label=createUnitHud(u);this.hud.append(label);
    const style=battleStyleFor(u),walk=style?.CustomWalk||u.hero.profile.weaponType+'_walk';
    const actor={label,walk,damaged:style?.CustomDamaged||'damaged',actionToken:null};
    this.actors.set(u.id,actor);
-   if(this.mode==='portrait'){
+   if(!characterPlayer){
     const portrait=document.createElement('canvas');
     portrait.width=portrait.height=80;portrait.className='unit-portrait';portrait.setAttribute('aria-hidden','true');
     label.append(portrait);
@@ -186,7 +201,7 @@ export class NativeView {
    }
    const pool=this.pools.get(u.hero.key),root=new THREE.Group();this.scene.add(root);
    const rt={scene:root,camera:this.camera,renderer:this.renderer,screenScene:this.screenScene,screenCamera:this.screenCamera,index:pool?.index??u.resource.index,textures:pool?.textures,geometries:pool?.geometries,cameraConfig:pool?.cameraConfig,seed:20261130,topView:false,group:new THREE.Group()};root.add(rt.group);
-   const player=new FxCharacterPlayer(rt);rt.characterPlayer=player;
+   const player=new characterPlayer.FxCharacterPlayer(rt);rt.characterPlayer=player;
    if(!this.characterCaches.has(u.key))this.characterCaches.set(u.key,new Map());
    player.cache=this.characterCaches.get(u.key);
    if(this.equipmentItems)player.items=this.equipmentItems;
@@ -206,7 +221,7 @@ export class NativeView {
   const {pool,effect}=source,duration=effect.duration;
   const root=new THREE.Group();root.position.set(u.position[0],0,-u.position[2]);this.scene.add(root);
   const runtime={...a.rt,scene:root,index:pool.index,textures:pool.textures,geometries:pool.geometries,cameraConfig:pool.cameraConfig};
-  const fx=new FxActionPlayer(runtime);
+  const fx=new this.FxActionPlayer(runtime);
   const link={delay:0,fxEnd:duration,graphPosition:[0,0,0]};
   let follow;
   if(sourceUnit){
@@ -258,7 +273,7 @@ export class NativeView {
   const p=actor.player;
   const fxRoot=new THREE.Group();fxRoot.position.set(actor.origin[0],0,-actor.origin[2]);this.scene.add(fxRoot);
   const fxPlayer=Object.assign(Object.create(p),{direction:options.direction}),fxRuntime={...actor.rt,scene:fxRoot,characterPlayer:fxPlayer};
-  const fx=new FxActionPlayer(fxRuntime),path=[{time:0,position:[0,0,0]}];
+  const fx=new this.FxActionPlayer(fxRuntime),path=[{time:0,position:[0,0,0]}];
   let followsOwner=false;
   const tracks=module.tracks.map(track=>{
    if(!track.link.graphFollow||track.link.screen||track.link.motionPath||!track.link.graphPosition)return track;
@@ -274,7 +289,7 @@ export class NativeView {
   if(!actor?.player||!tracks.length||!this.fullEffects)return;
   const root=new THREE.Group();root.position.set(origin[0],origin[1],-origin[2]);this.scene.add(root);
   const characterPlayer=Object.assign(Object.create(actor.player),{direction:options.direction});
-  const fx=new FxActionPlayer({...actor.rt,scene:root,characterPlayer});
+  const fx=new this.FxActionPlayer({...actor.rt,scene:root,characterPlayer});
   fx.load({tracks},{...options,showTarget:false});
   const duration=Math.max(...tracks.map(track=>track.at+track.link.fxEnd));
   this.effects.add({root,fx,start,duration,flight});

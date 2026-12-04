@@ -176,9 +176,7 @@ export function bindBatchDialog(dialog,opener,getInput){
  };
  form.onsubmit=async event=>{
   event.preventDefault();
-  if(active||!form.reportValidity())return;
-  const input=getInput();
-  if(!input)return;
+  if(launch.disabled||!form.reportValidity())return;
   let tolerances;
   try{
    if(enableTolerances.checked)tolerances=normalizeTolerances(Object.fromEntries(Object.entries(toleranceFieldsByKey).map(
@@ -189,10 +187,14 @@ export function bindBatchDialog(dialog,opener,getInput){
    return;
   }
   toleranceError.hidden=true;
-  launch.disabled=count.disabled=true;stop.disabled=false;download.disabled=true;
+  launch.disabled=count.disabled=true;download.disabled=true;
+  section.hidden=false;status.textContent='读取原生对局动作…';
   updateToleranceInputs(true);
   try{
+   const input=await getInput();
+   if(!input){status.textContent='阵容准备中，请稍后重试。';return;}
    active=runBatch({...input,count:count.valueAsNumber,tolerances,onUpdate:render});
+   stop.disabled=false;
    latest=await active.done;
    render(latest);
    const {snapshot,...entry}=latest;
