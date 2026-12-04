@@ -283,7 +283,14 @@ function changeOrder(offset){
 }
 let portraitData;
 async function portrait(canvas,h){
- portraitData??=Promise.all([fetch('/gtlibrary/gtatlas/assets/portraits.json').then(r=>r.json()),GTResources.image('/gtlibrary/gtatlas/assets/portraits.png')]);
+ portraitData??=Promise.all([
+  GTResources.fetch('/gtlibrary/gtatlas/assets/portraits.json').then(response=>{
+   if(!response.ok)throw Error('头像图集索引读取失败：HTTP '+response.status);
+   if(response.headers.get('content-type')?.includes('text/html'))throw Error('头像图集索引返回了 HTML');
+   return response.json();
+  }),
+  GTResources.image('/gtlibrary/gtatlas/assets/portraits.png')
+ ]).catch(error=>{portraitData=null;throw error;});
  const[data,image]=await portraitData,entry=data.frames[h.spec.Name]||data.frames[h.appearance??h.profile.sourceResource]||data.frames[h.spec.Name.replace('_myth','')];if(!entry)return;
  const f=entry.frame,ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;ctx.drawImage(image,f.x,f.y,f.w,f.h,0,0,80,80);
 }
