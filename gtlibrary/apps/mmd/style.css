@@ -33,8 +33,26 @@ input[type=range]{min-width:60px;margin:0}
 .characters [aria-pressed=true]{background:var(--accent-soft);border-color:#536c99}
 .characters small{display:block;color:var(--muted);font-size:11px}
 .stage{position:relative;display:grid;place-items:center;min-height:235px;height:clamp(235px,46dvh,550px);margin:8px 0;background-color:#10141b;background-image:radial-gradient(#323b49 1px,transparent 1px);background-size:16px 16px;border:1px solid var(--border);border-radius:8px;touch-action:pan-y;cursor:ew-resize}
-.stage canvas{display:block;width:auto;height:100%;max-width:100%;object-fit:contain;min-height:0}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .stage p{position:absolute;margin:12px;padding:6px 10px;background:var(--panel);border-radius:7px;text-align:center;overflow-wrap:anywhere}
+.stage.is-editing{cursor:move;touch-action:none}
+.stage.crop-mode{cursor:crosshair;touch-action:none;overflow:hidden}
+#crop-box{position:absolute;z-index:1;outline:1px solid var(--accent-hover);outline-offset:-1px;pointer-events:none}
+.crop-mode #crop-box{box-shadow:0 0 0 200vmax #080b1166}
+#crop-box i{display:none;position:absolute;width:14px;height:14px;background:var(--accent-hover);border:2px solid var(--panel)}
+.crop-mode #crop-box i{display:block;pointer-events:auto}
+#crop-box [data-crop-corner=nw]{left:0;top:0;cursor:nwse-resize}
+#crop-box [data-crop-corner=ne]{right:0;top:0;cursor:nesw-resize}
+#crop-box [data-crop-corner=sw]{left:0;bottom:0;cursor:nesw-resize}
+#crop-box [data-crop-corner=se]{right:0;bottom:0;cursor:nwse-resize}
+#edit-crop[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+.stage-engine{position:fixed;left:-200vw;top:0;width:460px;height:370px;overflow:hidden;pointer-events:none;contain:strict}
+.stage-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.stage-toolbar h2{margin-right:4px}
+.stage-toolbar [aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+#stage-name{color:var(--muted);overflow-wrap:anywhere}
+.stage-controls{display:grid;grid-template-columns:repeat(4,minmax(80px,1fr)) auto;align-items:end;gap:6px;padding:0;margin:0;border:0}
+@media(max-width:1160px){.stage-controls{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .time{min-width:108px;text-align:right;white-space:nowrap}
 .source{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
 .source canvas{display:block;width:min(100%,360px);height:auto;margin:auto;background:#131820;border-radius:7px}

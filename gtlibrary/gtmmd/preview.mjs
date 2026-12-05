@@ -16,10 +16,18 @@ export function sampleFace(motion,time){
   return {...pose,mouth:Math.min(1,pose.mouth*mouthGain),eyes:{L:gaze(pose.eyes.L),R:gaze(pose.eyes.R)}};
 }
 
-export function renderActor(image,rigs,pose,angle,zoom,textures){
+export function actorAnchor(sceneWidth,placement){
+  return {x:sceneWidth/2+(originX-46)*5+(placement?.x??0),y:originY*5+(placement?.y??0)};
+}
+
+export function renderActor(image,rigs,pose,angle,zoom,textures,placement,view){
   const solution=solve(rigs,angle,pose);
   solution.faceTextures=textures;
-  render(image,solution,originX/zoom,originY/zoom,image.width/92*zoom);
+  const anchor=actorAnchor(view?.sceneWidth??width,placement);
+  const x=(anchor.x-(view?.x??0))/5,y=(anchor.y-(view?.y??0))/5;
+  const scale=zoom*((placement?.scale??100)/100);
+  const density=view?.scale??image.width/width;
+  render(image,solution,x/scale,y/scale,density*5*scale);
 }
 
 export function drawSource(canvas,pose){

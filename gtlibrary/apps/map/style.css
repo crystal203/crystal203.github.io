@@ -81,3 +81,5 @@ body.presentation-layout .workspace>.map-layout{display:flex!important}body.pres
 @media(max-width:760px) and (max-height:650px){#scene-panel[open]{height:var(--timeline-height,60dvh)}.scene-body>.scene-row:first-child{max-height:50px}.timeline-tabs button{padding:3px 6px}.timeline-tools{max-height:45px}#scene-status{max-height:16px}}
 
 .operation-body .toolbar label{display:flex}
+
+#mmd-capture-status{display:block;color:#f3a9a9;font-size:12px}

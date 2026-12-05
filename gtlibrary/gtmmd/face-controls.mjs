@@ -96,6 +96,21 @@ export function bindFaceControls(element,selectAngle,invalidate){
   function setFollowing(on){
     following=on;controls.disabled=models.size===0||on;
   }
+  function snapshot(){
+    return {direction:direction.value,auto:element('autoBlink').checked,
+      targets:Object.fromEntries(Object.entries(states).map(([name,state])=>[name,{...state.target}]))};
+  }
+  function restore(saved){
+    direction.value=saved.direction;
+    element('autoBlink').checked=saved.auto;
+    next=now()+350;
+    for(const [name,target] of Object.entries(saved.targets)){
+      states[name]=fresh();
+      states[name].target={...target};
+      states[name].value={...target};
+    }
+    refresh();invalidate();
+  }
   function capture(){
     const bound=models,auto=element('autoBlink').checked,directions=selected();
     const targets=Object.fromEntries(Object.entries(states).map(([name,state])=>[name,{...state.target}]));
@@ -109,7 +124,7 @@ export function bindFaceControls(element,selectAngle,invalidate){
       return expressionFrame(bound,neutralExpression,frame);
     };
   }
-  return {setModel,setFollowing,update,capture,textures:motion=>expressionFrame(models,neutralExpression,
+  return {setModel,setFollowing,update,snapshot,restore,capture,textures:motion=>expressionFrame(models,neutralExpression,
     motion?{front:motion,side:motion}:values)};
 
 }

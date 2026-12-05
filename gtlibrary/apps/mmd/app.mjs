@@ -3,17 +3,20 @@ import {characterThumbnails} from '../../gtmmd/character-thumbnails.mjs';
 import {parseBVH,rest} from '../../gtmmd/motion.mjs';
 import {parseVMD} from '../../gtmmd/vmd.mjs';
 import {prepareExpressionRig} from '../../gtmmd/animate-expression.mjs';
-import {bindFaceControls} from '../../gtmmd/face-controls.mjs';
+import {bindFaceControls} from '../../gtmmd/face-controls.mjs?v=mmd-stage';
 import {preparePart} from '../../gtmmd/raster.mjs';
 import {defaultSideAngle,solve} from '../../gtmmd/rig.mjs';
-import {width,height,orbitSpeed,wrapAngle,samplePose,sampleFace,renderActor,drawSource} from '../../gtmmd/preview.mjs?v=face-gain';
+import {width,height,actorAnchor,orbitSpeed,wrapAngle,samplePose,sampleFace,renderActor,drawSource} from '../../gtmmd/preview.mjs?v=framing';
+import {bindStage,stageCompositor} from '../../gtmmd/stage.mjs?v=framing';
+import {bindExportRegion} from '../../gtmmd/export-region.mjs';
 import {exportMotion} from '../../gtmmd/export.mjs';
 import {offerDownload} from '../../core/export-utils.js';
 
 const $=id=>document.getElementById(id);
 const params=new URLSearchParams(location.search);
 const actor=$('actor'),source=$('source'),context=actor.getContext('2d');
-const pixels=context.createImageData(width,height);
+let pixels=context.createImageData(width,height);
+let view={x:0,y:0,width,height,sceneWidth:width,sceneHeight:height,scale:1};
 const motions=new Map([
   ['walk',{id:'walk',duration:1.2}],
   ['rest',{id:'rest',duration:1}],
@@ -22,6 +25,25 @@ const motions=new Map([
 ]);
 const lifetime=new AbortController();
 const thumbnails=characterThumbnails($('characters'),lifetime.signal);
+let stageLayout,stagePreview,stageTime=0,stageLoading=false;
+const stage=bindStage($,lifetime.signal,()=>{
+  stageLayout=stage.snapshot();
+  invalidate();
+},()=>crop.setEditing(false));
+const crop=bindExportRegion($,()=>stage.setEditing(false),lifetime.signal);
+const stageSize=new ResizeObserver(([{contentRect:bounds}])=>{
+  if(!bounds.width||!bounds.height)return;
+  const next=Math.max(1,Math.round(bounds.width/bounds.height*height));
+  if(next===view.width)return;
+  view={...view,width:next,sceneWidth:next};
+  actor.width=next;
+  pixels=context.createImageData(next,height);
+  stagePreview=null;
+  crop.resize(next,height);
+  invalidate();
+});
+stageSize.observe($('stage'));
+lifetime.signal.addEventListener('abort',()=>stageSize.disconnect(),{once:true});
 let entries,sorted=[],wiki,selected,pack,rigs,activeSkin='',zoom=1,stages=[];
 let characterLoad,selectionId=0,motionId='walk',motionRequest=0,importId=0;
 let time=0,angle=32,playing=true,dirty=true,last=performance.now(),frameId,exportAbort;
@@ -43,7 +65,7 @@ function motion(){
   return {...motions.get(motionId),follow:!$('vmdControls').hidden&&$('followVmdFace').checked,
     mouthGain:Number($('vmdMouthGain').value)/100,gazeGain:Number($('vmdGazeGain').value)/100};
 }
-function seek(value){time=value;invalidate();}
+function seek(value,syncStage=true){time=value;if(syncStage)stageTime=value;invalidate();}
 function setAngle(value,manual=true){
   angle=wrapAngle(value);
   if(manual)$('orbit').checked=false;
@@ -55,13 +77,23 @@ function inspectFacing(yaw){
   setPlay(false);
   setAngle(angle+yaw-current);
 }
+function footShadow(layout,sceneWidth,zoom){
+  const anchor=actorAnchor(sceneWidth,layout.actor),{x,y,scale}=layout.shadow;
+  return {x:anchor.x+x,y:anchor.y+y,radius:30*zoom*(layout.actor.scale/100)*(scale/100)};
+}
 function draw(){
   const current=motion(),pose=samplePose(current,time);
   drawSource(source,pose);
   if(rigs){
-    renderActor(pixels,rigs,pose,angle,zoom,face.textures(sampleFace(current,time)));
-    context.putImageData(pixels,0,0);
-  }else context.clearRect(0,0,width,height);
+    renderActor(pixels,rigs,pose,angle,zoom,face.textures(sampleFace(current,time)),stageLayout?.actor,view);
+  }
+  const shadow=rigs&&$('dancer-shadow').checked?footShadow(stageLayout,view.sceneWidth,zoom):null;
+  if(stageLayout?.render||shadow){
+    stagePreview??=stageCompositor(view);
+    context.clearRect(0,0,view.width,view.height);
+    context.drawImage(stagePreview.draw(rigs?pixels:null,stageLayout,stageTime,shadow),0,0);
+  }else if(rigs)context.putImageData(pixels,0,0);
+  else context.clearRect(0,0,view.width,view.height);
   $('angle').value=angle;
   $('yaw').value=rigs?angle.toFixed(1)+'°':'';
   $('time').value=Math.round(time/current.duration*Number($('time').max));
@@ -71,7 +103,7 @@ function tick(now){
   const delta=Math.min(.1,(now-last)/1000);
   last=now;
   if(!exportAbort){
-    if(playing)seek((time+delta)%motion().duration);
+    if(playing){seek((time+delta)%motion().duration,false);stageTime+=delta;}
     if(rigs&&$('orbit').checked)setAngle(angle+orbitSpeed*delta,false);
     if(face.update(now))invalidate();
     if(dirty){
@@ -79,7 +111,7 @@ function tick(now){
       try{draw();}
       catch(error){
         rigs=null;face.setModel(new Map());setReady();
-        context.clearRect(0,0,width,height);
+        context.clearRect(0,0,view.width,view.height);
         notice('status',error.message,true);
       }
     }
@@ -90,7 +122,7 @@ function tick(now){
 function setReady(){
   $('angle').disabled=$('orbit').disabled=!rigs;
   $('viewControls').disabled=false;
-  $('exportControls').disabled=!rigs;
+  $('exportControls').disabled=!rigs||stageLoading;
   invalidate();
 }
 function renderCharacters(){
@@ -237,6 +269,11 @@ async function selectMotion(id){
     if(request===motionRequest&&!lifetime.signal.aborted)notice('motionStatus',error.message,true);
   }
 }
+function addMotion(id,label,filename,data){
+  const item=decodeMotion(data,filename);
+  motions.set(id,{...item,filename,data,label});
+  $('motion').add(new Option(label,id));
+}
 async function importMotions(files){
   const request=++motionRequest;
   const failures=[];
@@ -245,14 +282,14 @@ async function importMotions(files){
     try{
       if(!/\.(bvh|vmd)$/i.test(file.name))throw Error('请选择 BVH 或 VMD');
       const data=/\.vmd$/i.test(file.name)?await file.arrayBuffer():await file.text();
-      if(lifetime.signal.aborted)return;
-      const item=decodeMotion(data,file.name),id='import-'+(++importId);
+      lifetime.signal.throwIfAborted();
+      const id='import-'+(++importId);
       let label=file.name,suffix=1;
       while([...$('motion').options].some(option=>option.text===label))label=file.name+' ('+(++suffix)+')';
-      motions.set(id,item);$('motion').add(new Option(label,id));latest=id;
+      addMotion(id,label,file.name,data);latest=id;
     }catch(error){failures.push(file.name+' · '+error.message);}
   }
-  if(request!==motionRequest)return;
+  if(request!==motionRequest||lifetime.signal.aborted)return;
   if(latest)await selectMotion(latest);
   if(failures.length)notice('motionStatus',failures.join(' / '),true);
 }
@@ -261,6 +298,7 @@ function updateFormat(){
   const alpha=$('format').value==='gif'||$('format').value==='png';
   $('transparent').disabled=!alpha;
   $('background').disabled=alpha&&$('transparent').checked;
+  crop.sync();
 }
 function lockExport(locked){
   for(const panel of document.querySelectorAll('.picker,.viewer,#motionControls,#faceControls,#exportControls'))panel.inert=locked;
@@ -268,17 +306,25 @@ function lockExport(locked){
   $('progress').value=0;
 }
 async function exportClip(){
-  if(!rigs||exportAbort)return;
+  if(!rigs||exportAbort||stageLoading)return;
   const current=motion(),start=Number($('start').value),end=Number($('end').value),fps=Number($('fps').value);
   const duration=end-start,frames=Math.ceil(duration*fps);
   if(!Number.isInteger(fps)||fps<1||fps>100||start<0||end>current.duration||duration<=0||frames>3600){
     notice('exportStatus','检查起止时间和帧率 · 上限 3600 帧',true);return;
   }
   const format=$('format').value,size=Number($('size').value);
+  const region=crop.region(),cropView={...view,...region,scale:size};
+  const outputWidth=region.width*size,outputHeight=region.height*size;
+  if(outputWidth>4096||outputHeight>4096||outputWidth*outputHeight>8388608){
+    notice('exportStatus','缩小导出区域或降低输出倍率',true);return;
+  }
   const transparent=!$('transparent').disabled&&$('transparent').checked;
   const background=$('background').value,spin=$('orbit').checked;
-  const image=new ImageData(width*size,height*size);
+  const image=new ImageData(outputWidth,outputHeight);
   const frozen={angle,zoom,rigs,textures:face.capture()};
+  const layout=stage.snapshot();
+  const shadow=$('dancer-shadow').checked?footShadow(layout,cropView.sceneWidth,frozen.zoom):null;
+  const compositor=layout.render||shadow?stageCompositor(cropView):null;
   const name=activeSkin||selected.name;
   exportAbort=new AbortController();
   const {signal}=exportAbort;
@@ -287,7 +333,8 @@ async function exportClip(){
     const result=await exportMotion({format,width:image.width,height:image.height,frames,fps,duration,transparent,background,signal,
       getFrame:(_,elapsed)=>{
         const at=start+elapsed,yaw=frozen.angle+(spin?elapsed*orbitSpeed:0);
-        renderActor(image,frozen.rigs,samplePose(current,at),wrapAngle(yaw),frozen.zoom,frozen.textures(sampleFace(current,at),elapsed));
+        renderActor(image,frozen.rigs,samplePose(current,at),wrapAngle(yaw),frozen.zoom,frozen.textures(sampleFace(current,at),elapsed),layout.actor,cropView);
+        if(compositor){compositor.draw(image,layout,at,shadow);return compositor.pixels();}
         return image.data;
       },
       onProgress:value=>{$('progress').value=value;}
@@ -322,29 +369,82 @@ for(const channel of ['Mouth','Gaze']){
   slider.oninput=()=>{$('vmd'+channel+'Value').value=slider.value+'%';invalidate();};
 }
 $('format').onchange=$('transparent').onchange=updateFormat;
+$('size').onchange=crop.sync;
 $('export').onclick=exportClip;
 $('cancel').onclick=()=>{exportAbort?.abort();notice('exportStatus','已取消导出');};
 let drag;
 $('stage').onpointerdown=event=>{
-  if(!rigs||event.button!==0)return;
-  drag={x:event.clientX,angle};
+  if((!rigs&&!stage.editing)||event.button!==0)return;
+  const bounds=actor.getBoundingClientRect();
+  drag={x:event.clientX,y:event.clientY,angle,placement:stage.begin(),ratioX:bounds.width/view.width,ratioY:bounds.height/view.height};
   $('stage').setPointerCapture(event.pointerId);
 };
-$('stage').onpointermove=event=>{if(drag)setAngle(drag.angle+(event.clientX-drag.x)*.7);};
+$('stage').onpointermove=event=>{
+  if(!drag)return;
+  const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
+  if(drag.placement&&stage.editing&&drag.ratioX>0&&drag.ratioY>0)stage.move(drag.placement,dx/drag.ratioX,dy/drag.ratioY);
+  else if(!drag.placement)setAngle(drag.angle+dx*.7);
+};
 $('stage').onlostpointercapture=()=>{drag=null;};
+$('stage').addEventListener('wheel',event=>{
+  if(!stage.editing)return;
+  event.preventDefault();
+  const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?actor.clientHeight:1);
+  stage.zoom(Math.exp(-Math.max(-240,Math.min(240,delta))*.002));
+},{passive:false});
 $('stage').onkeydown=event=>{
+  if(stage.editing){
+    if(event.key==='Escape')$('edit-stage').click();
+    const movement={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+    if(movement){
+      event.preventDefault();
+      const step=event.shiftKey?10:1;
+      stage.move(stage.begin(),movement[0]*step,movement[1]*step);
+    }
+    return;
+  }
   if(!rigs||!['ArrowLeft','ArrowRight'].includes(event.key))return;
   event.preventDefault();setAngle(angle+(event.key==='ArrowLeft'?5:-5));
 };
 addEventListener('gt-language-change',renderCharacters);
 addEventListener('gt-aliases-change',renderCharacters);
 addEventListener('gt-favorites-change',renderCharacters);
+const draftKey='mmd-preview';
+const draftFields=['start','end','format','fps','size','background','vmdMouthGain','vmdGazeGain'];
+const draftChecks=['transparent','followVmdFace','orbit','dancer-shadow'];
+function rememberPreview(){
+  if(!selected)return;
+  const files=[...motions].filter(([,item])=>item.filename).map(([id,{data,filename,label}])=>({id,data,filename,label}));
+  GTBridge.workspace.set(draftKey,{name:selected.name,skin:activeSkin,motionId,files,importId,time,stageTime,angle,playing,face:face.snapshot(),crop:crop.snapshot(),
+    fields:Object.fromEntries(draftFields.map(id=>[id,$(id).value])),
+    checks:Object.fromEntries(draftChecks.map(id=>[id,$(id).checked]))});
+}
+async function restorePreview(saved){
+  $('motionControls').disabled=true;
+  try{
+    importId=saved.importId;
+    for(const {id,data,filename,label} of saved.files)if(filename)addMotion(id,label,filename,data);
+    if(motions.has(saved.motionId))await selectMotion(saved.motionId);
+    if(lifetime.signal.aborted)return;
+    for(const [id,value] of Object.entries(saved.fields))$(id).value=value;
+    for(const [id,value] of Object.entries(saved.checks))$(id).checked=value;
+    crop.restore(saved.crop);stage.sync();
+    $('vmdMouthGain').oninput();$('vmdGazeGain').oninput();
+    refreshFaceMotion();updateFormat();face.restore(saved.face);
+    setAngle(saved.angle,false);seek(Math.min(saved.time,motion().duration));setPlay(saved.playing);
+    stageTime=saved.stageTime??saved.time;
+  }finally{$('motionControls').disabled=false;}
+}
 addEventListener('gt-dispose',()=>{
+  rememberPreview();
   lifetime.abort();characterLoad?.abort();exportAbort?.abort();cancelAnimationFrame(frameId);
 },{once:true});
 
 async function init(){
   updateFormat();
+  stageLoading=true;
+  stage.load().catch(error=>{if(!lifetime.signal.aborted)notice('stage-status',error.message,true);})
+    .finally(()=>{stageLoading=false;if(!lifetime.signal.aborted)setReady();});
   frameId=requestAnimationFrame(tick);
   [entries,wiki]=await Promise.all([characterCatalog(lifetime.signal),GTWikiCatalog.load().catch(()=>null)]);
   if(lifetime.signal.aborted)return;
@@ -355,5 +455,9 @@ async function init(){
   if(yaw!==undefined)setAngle(yaw);
   selected=entry;renderCharacters();$('search').disabled=false;
   await selectCharacter(entry,params.get('skin'));
+  const saved=GTBridge.workspace.get(draftKey);
+  if(saved?.name===entry.name&&saved.skin===activeSkin&&(!params.has('direction')||params.get('kind')==='mmd-stage')){
+    await restorePreview(saved);
+  }
 }
 init().catch(error=>{if(!lifetime.signal.aborted)notice('status',error.message,true);});

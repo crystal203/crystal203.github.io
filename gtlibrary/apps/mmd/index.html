@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>舞蹈 · gtMMD</title>
-  <link rel="stylesheet" href="style.css?v=face-gain">
+  <link rel="stylesheet" href="style.css?v=framing">
   <link rel="stylesheet" href="../../shared/theme.css">
   <link rel="stylesheet" href="../../shared/favorites.css">
 </head>
@@ -21,6 +21,7 @@
     <header><h2 id="actorName">预览</h2><output id="yaw"></output></header>
     <div id="stage" class="stage" tabindex="0" aria-label="拖动或按左右方向键旋转人物">
       <canvas id="actor" width="460" height="370"></canvas>
+      <div id="crop-box" aria-hidden="true" hidden><i data-crop-corner="nw"></i><i data-crop-corner="ne"></i><i data-crop-corner="sw"></i><i data-crop-corner="se"></i></div>
       <p id="status" role="status">正在加载角色…</p>
     </div>
     <fieldset id="viewControls" class="group" disabled>
@@ -33,6 +34,23 @@
         <output id="timeOut" class="time"></output>
       </div>
     </fieldset>
+    <section class="group" aria-label="舞台">
+      <div class="stage-toolbar">
+        <h2>舞台</h2><button id="pick-stage" type="button">从地图取景</button>
+        <button id="edit-stage" type="button" aria-pressed="false" title="拖动平移，滚轮缩放">调整舞台</button>
+        <button id="clear-stage" type="button" hidden>移除舞台</button>
+        <label class="check"><input id="dancer-shadow" type="checkbox"> 脚底阴影</label>
+        <span id="stage-name"></span>
+      </div>
+      <fieldset id="stage-controls" class="stage-controls" aria-label="舞台位置和缩放" hidden>
+        <label class="field"><span>调整对象</span><select id="stage-layer"><option value="background">背景</option><option value="actor">角色</option><option value="shadow">脚底阴影</option></select></label>
+        <label class="field"><span>水平</span><input id="stage-x" type="number" step="any" value="0"></label>
+        <label class="field"><span>垂直</span><input id="stage-y" type="number" step="any" value="0"></label>
+        <label class="field"><span>缩放 %</span><input id="stage-scale" type="number" min=".1" max="10000" step=".1" value="100"></label>
+        <button id="reset-stage-layer" type="button">重置位置和缩放</button>
+      </fieldset>
+      <p id="stage-status" class="notice error" role="status" hidden></p>
+    </section>
     <div class="source">
       <h2>3D 骨骼</h2>
       <canvas id="source" width="360" height="156" aria-label="同步 3D 骨骼"></canvas>
@@ -78,10 +96,18 @@
       <div class="grid">
         <label class="field"><span>格式</span><select id="format"><option value="gif">GIF</option><option value="mp4">MP4 · H.264</option><option value="mov">MOV · H.264</option><option value="png">PNG 序列 ZIP</option></select></label>
         <label class="field"><span>帧率</span><input id="fps" type="number" min="1" max="100" value="30"></label>
-        <label class="field"><span>尺寸</span><select id="size"><option value="1">460 × 370</option><option value="2">920 × 740</option><option value="3">1380 × 1110</option></select></label>
+        <label class="field"><span>输出倍率</span><select id="size"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option></select></label>
         <label class="field"><span>背景</span><input id="background" type="color" value="#00ff00"></label>
         <label class="field"><span>起点（秒）</span><input id="start" type="number" min="0" step="any" value="0"></label>
         <label class="field"><span>终点（秒）</span><input id="end" type="number" min="0" step="any" value="1.2"></label>
+      </div>
+      <div class="row"><button id="edit-crop" type="button" aria-pressed="false">框选导出区域</button><output id="output-size"></output></div>
+      <div id="crop-controls" class="grid" hidden>
+        <label class="field"><span>水平</span><input id="crop-x" type="number" min="0" step="1"></label>
+        <label class="field"><span>垂直</span><input id="crop-y" type="number" min="0" step="1"></label>
+        <label class="field"><span>宽度</span><input id="crop-width" type="number" min="1" step="1"></label>
+        <label class="field"><span>高度</span><input id="crop-height" type="number" min="1" step="1"></label>
+        <button id="reset-crop" type="button">使用整个画面</button>
       </div>
       <label class="check"><input id="transparent" type="checkbox" checked> 透明背景</label>
       <div class="row"><button id="export" class="primary" type="button">导出</button><a id="download" download hidden></a></div>
@@ -96,12 +122,13 @@
 <script src="../../core/delivery.js"></script>
 <script src="../../core/resources.js"></script>
 <script src="../../core/wiki-catalog.js"></script>
+<script src="../../core/map-catalog.js"></script>
 <script src="../../core/aliases.js"></script>
 <script src="../../core/favorites.js"></script>
 <script src="../../core/bridge.js"></script>
 <script src="../../gtatlas/core.js"></script>
 <script src="../../gtasset/core.js"></script>
 <script src="../../vendor/spine-webgl.js?v=3.8-utf8"></script>
-<script type="module" src="app.mjs?v=face-gain"></script>
+<script type="module" src="app.mjs?v=framing"></script>
 </body>
 </html>

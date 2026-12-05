@@ -456,6 +456,50 @@ function buildClouds(key, tiles, group, layerIndex) {
   try{animate(time);camera.updateMatrixWorld();const {exportMap}=await import('./export.js');return await exportMap({renderer,camera:camera.clone(),group:mapGroup,map,bundle,textures,selectedIds:new Set(selection.ids),effectMeshes:new Set([...items.batches.map(b=>b.mesh),...effects.batches.filter(b=>!b.staticSprite).map(b=>b.mesh),...states.batches.filter(b=>!b.staticSprite).map(b=>b.mesh),...cloudBatches]),reflectedMeshes:new Set([...effects.batches,...states.batches].map(b=>b.mesh)),state:state(),time},{...options,time,signal:exportAbort.signal});}
   finally{options.signal?.removeEventListener('abort',abort);exportAbort=null;exporting=false;controls.enabled=true;if(!disposed&&map===sourceMap&&mapGroup===sourceGroup){particleTime.value=performance.now()*.001;mapStartTime=particleTime.value-previousTime;animate(previousTime);}}
  };
+ this.captureStage=display=>{
+  if(!map||disposed||exporting)throw Error('当前地图无法取景');
+  return {version:1,hash:map.sha256,phase:Math.max(0,particleTime.value-mapStartTime),
+   view:{position:camera.position.toArray(),target:controls.target.toArray(),zoom:camera.zoom,oblique,unityView},
+   layers:[...layerGroups].map(([name,group])=>[name,group.visible]),display,
+   edits:thisRuntime.captureEdits({delta:true})};
+ };
+ this.restoreStageView=view=>{
+  oblique=view.oblique;unityView=view.unityView;
+  controls.minPolarAngle=unityView?Math.PI/4:.02;
+  controls.maxPolarAngle=unityView?Math.PI/4:Math.PI*.49;
+  controls.target.fromArray(view.target);camera.position.fromArray(view.position);
+  camera.zoom=view.zoom;camera.lookAt(controls.target);camera.updateProjectionMatrix();changed();
+ };
+ this.stageRenderer=async(snapshot,signal)=>{
+  thisRuntime.videoBridge.manual();
+  if(snapshot.display.characters&&snapshot.display.charactersLoaded!==false)await thisRuntime.loadCharacters();
+  signal?.throwIfAborted();
+  await thisRuntime.restoreEdits(structuredClone(snapshot.edits));
+  signal?.throwIfAborted();
+  for(const [name,visible] of snapshot.layers){const group=layerGroups.get(name);if(group)group.visible=visible;}
+  const display=snapshot.display;
+  thisRuntime.setCharacters(display.characters);
+  thisRuntime.setCharacterShadows(display.characterShadows);
+  thisRuntime.setEnvironment(display.effects);
+  thisRuntime.setCollectibles(display.collectibles);
+  thisRuntime.setBrightness(display.brightness);
+  thisRuntime.restoreStageView(snapshot.view);
+  renderer.setPixelRatio(1);
+  camera.zoom=1;
+  return (seconds,width,height,logicalWidth,logicalHeight,placement)=>{
+   if(renderer.domElement.width!==width||renderer.domElement.height!==height)renderer.setSize(width,height,false);
+   // Derive the view from the destination canvas. The saved camera has no crop.
+   const pixelsPerTile=32*snapshot.view.zoom*placement.scale/100;
+   const halfW=logicalWidth/(2*pixelsPerTile),halfH=logicalHeight/(2*pixelsPerTile);
+   const x=-placement.x/pixelsPerTile,y=placement.y*camera.nativeViewportScale()/pixelsPerTile;
+   camera.left=x-halfW;camera.right=x+halfW;camera.top=y+halfH;camera.bottom=y-halfH;
+   camera.updateProjectionMatrix();
+   const time=snapshot.phase+seconds;
+   particleTime.value=time;
+   thisRuntime.videoBridge.render(time,time,true);
+   return renderer.domElement;
+  };
+ };
  this.render=(animationTime=particleTime.value-mapStartTime)=>{animate(animationTime);controls.update();sampleSpeech();renderer.render(scene,camera);};
  this.getDiagnostics=()=>({characters:characters.diagnostics(),scriptedDoors:doors.entries.length,gimmicks:states.diagnostics(),animatedMaterials:nativeAnimations.map(a=>({name:a.material.userData.source,tint:(a.material.uniforms._TintColor?.value||a.material.uniforms.tint?.value)?.toArray()})),drawCalls:renderer.info.render.calls,geometries:renderer.info.memory.geometries,textures:renderer.info.memory.textures,failedPrograms:renderer.info.programs.filter(p=>p.diagnostics?.runnable===false).length});
  const marquee=document.createElement('div');marquee.className='map-marquee';marquee.style.cssText='position:absolute;pointer-events:none;border:1px solid #8ad5ff;background:#8ad5ff22;z-index:3;display:none';host.append(marquee);let boxStart=null,oldOrbit=true;

@@ -1,6 +1,8 @@
 // Timeline UI is parked for migration; keep events-panel.js and timeline-editor.js reusable.
 
-import {loadCore} from '../../core/api.js';
+import {loadCore} from '../../core/api.js?v=live-stage';
+
+const stagePick=new URLSearchParams(location.search).get('kind')==='mmd-stage';
 const $=id=>document.getElementById(id),base=new URL('../../resources/map/',location.href);
 // Panel visibility belongs to the map workspace, including the desktop directory.
 const narrowLayout=matchMedia('(max-width:760px)');
@@ -16,6 +18,7 @@ const savedWorkspace=new URLSearchParams(location.search).has('video')?null:GTBr
 function stashEdits(){if(loadedMapId){const state=runtime.getState();if(state.edited||state.history.undo||state.history.redo)editSessions.set(loadedMapId,runtime.captureEdits());else editSessions.delete(loadedMapId);}if(!new URLSearchParams(location.search).has('video'))GTBridge.workspace.set('map-edits',{sessions:[...editSessions],edited:[...editedMaps]});}
 function syncEditUI(){
  const ready=$('stage').dataset.ready==='true'&&!modelExporting,items=runtime?.getSelection()||[];
+ $('capture-mmd-stage').disabled=!ready;
  $('copy-tiles').disabled=!ready||!items.length||items.some(t=>!!t.character!==!!items[0]?.character)||pasting;
  $('paste-tiles').disabled=!ready||!clipboard||pasting;$('delete-tiles').disabled=!ready||!items.length||pasting;
  $('reset-all-tiles').disabled=!ready||!editedMaps.has(selected?.id)||pasting;
@@ -39,7 +42,7 @@ let directory,lastListKey=null,listGeneration=0;
 let scrollPositions;try{scrollPositions=new Map(JSON.parse(sessionStorage.getItem('gtmap.directory-scroll.v1')||'[]'));}catch{scrollPositions=new Map();}
 function rememberScroll(){if(lastListKey!==null){scrollPositions.set(lastListKey,$('maps').scrollTop);try{sessionStorage.setItem('gtmap.directory-scroll.v1',JSON.stringify([...scrollPositions]));}catch{}}}
 $('maps').addEventListener('scroll',rememberScroll,{passive:true});
-function notifySelection(){if(selected)GTBridge.selection({map:selected.id,category:$('category').value});}
+function notifySelection(){if(selected)GTBridge.selection({map:selected.id,category:$('category').value,...(stagePick?{kind:'mmd-stage'}:{})});}
 function chooseCategory(value){rememberScroll();$('category').value=value;renderList();notifySelection();}
 function renderList(){
  rememberScroll();
@@ -137,6 +140,21 @@ $('undo-edit').onclick=()=>runtime?.undo();$('redo-edit').onclick=()=>runtime?.r
  if(action){e.preventDefault();action();}
 });
 let modelAbort=null,modelExporting=false;
+$('capture-mmd-stage').hidden=!stagePick;
+$('capture-mmd-stage').onclick=()=>{
+ if(!stagePick||modelExporting||!runtime||$('stage').dataset.ready!=='true')return;
+ const {id,title,name}=selected,status=$('mmd-capture-status');
+ status.hidden=true;
+ try{
+  const snapshot=runtime.captureStage({
+   characters:$('characters').checked,characterShadows:$('character-shadows').checked,
+   charactersLoaded:!runtime.getState().characters.deferred,
+   effects:$('environment').checked,collectibles:$('collectibles').checked,brightness:Number($('brightness').value)
+  });
+  GTBridge.workspace.set('mmd-stage',{map:id,title:title||name,category:$('category').value,snapshot});
+  GTBridge.navigate('mmd',{}, {kind:'mmd-stage'});
+ }catch(error){status.textContent=error.message;status.hidden=false;}
+};
 $('cancel-model').onclick=()=>modelAbort?.abort();
 $('export-model').onclick=async()=>{
  if(modelExporting||!runtime||$('stage').dataset.ready!=='true')return;
@@ -148,7 +166,7 @@ $('export-model').onclick=async()=>{
 };
 addEventListener('gt-dispose',()=>modelAbort?.abort());
 
-async function boot(){try{const [core,data,animations,effects,states,formats,sorting,itemData]=await Promise.all([loadCore('map'),GTMapCatalog.load(),json('native-animations.json'),json('native-effects.json'),json('native-states.json'),json('vertex-formats.json'),json('sorting-layers.json'),json('item-metadata.json.gz')]);itemMetadata=itemData;nativeAnimators=animations;effectManifest=effects;stateManifest=states;pickupAssets=await json(states.sets.__pickup_star_piece);vertexFormats=formats;sortingLayers=sorting.layers;if(disposed)return;catalog=data;mapCore=core;runtime?.dispose();runtime=new core.MapRuntime($('stage'),{onChange:update,onPick:inspect,onSelection:updateSelection});const workerURL=new URL('../../gtmap/worker.js',import.meta.url);workerURL.searchParams.set('gtv',globalThis.GT_CACHE_VERSION||'characters-v1');worker=new Worker(workerURL,{type:'module'});worker.onmessage=({data})=>{const p=pending.get(data.id);if(!p)return;pending.delete(data.id);data.error?p.reject(new Error(data.error)):p.resolve(data.map);};worker.onerror=()=>{for(const p of pending.values())p.reject(new Error('地图解码 Worker 无法启动'));pending.clear();};directory=GTMapCatalog.navigation(catalog);for(const n of directory.ordered)$('category').add(new Option('　'.repeat(directory.path(n.id).length-1)+n.label,n.id));const params=new URLSearchParams(location.search),id=params.get('map'),item=catalog.maps.find(m=>m.id===id)||catalog.maps.find(m=>m.id==='afterworld_1_1')||catalog.maps[0];$('category').value=directory.resolve(params.get('category')||'categories',item);renderList();await selectMap(item);}catch(e){if(!disposed)message(e.message,true);}}
+async function boot(){try{const [core,data,animations,effects,states,formats,sorting,itemData]=await Promise.all([loadCore('map'),GTMapCatalog.load(),json('native-animations.json'),json('native-effects.json'),json('native-states.json'),json('vertex-formats.json'),json('sorting-layers.json'),json('item-metadata.json.gz')]);itemMetadata=itemData;nativeAnimators=animations;effectManifest=effects;stateManifest=states;pickupAssets=await json(states.sets.__pickup_star_piece);vertexFormats=formats;sortingLayers=sorting.layers;if(disposed)return;catalog=data;mapCore=core;runtime?.dispose();runtime=new core.MapRuntime($('stage'),{onChange:update,onPick:inspect,onSelection:updateSelection});const workerURL=new URL('../../gtmap/worker.js',import.meta.url);workerURL.searchParams.set('gtv',globalThis.GT_CACHE_VERSION||'characters-v1');worker=new Worker(workerURL,{type:'module'});worker.onmessage=({data})=>{const p=pending.get(data.id);if(!p)return;pending.delete(data.id);data.error?p.reject(new Error(data.error)):p.resolve(data.map);};worker.onerror=()=>{for(const p of pending.values())p.reject(new Error('地图解码 Worker 无法启动'));pending.clear();};directory=GTMapCatalog.navigation(catalog);for(const n of directory.ordered)$('category').add(new Option('　'.repeat(directory.path(n.id).length-1)+n.label,n.id));const params=new URLSearchParams(location.search),id=params.get('map'),item=catalog.maps.find(m=>m.id===id)||catalog.maps.find(m=>m.id==='afterworld_1_1')||catalog.maps[0];$('category').value=directory.resolve(params.get('category')||'categories',item);renderList();await selectMap(item);const stage=stagePick&&GTBridge.workspace.get('mmd-stage');if(stage?.map===item.id&&stage.snapshot?.view&&$('stage').dataset.ready==='true')runtime.restoreStageView(stage.snapshot.view);}catch(e){if(!disposed)message(e.message,true);}}
 boot();
 
 $('character-shadows').onchange=()=>runtime?.setCharacterShadows($('character-shadows').checked);$('character-shadow').onchange=()=>runtime?.setCharacterState({shadow:$('character-shadow').checked});$('character-shadow-alpha').oninput=()=>runtime?.setCharacterState({shadowAlpha:Number($('character-shadow-alpha').value)});$('character-shadow-scale').onchange=()=>{const value=Number($('character-shadow-scale').value);if(Number.isFinite(value)&&value>=.1&&value<=5)runtime?.setCharacterState({shadowScale:value});};
@@ -156,7 +174,7 @@ $('character-shadows').onchange=()=>runtime?.setCharacterShadows($('character-sh
 // Embedded shot editing preserves GTMap's complete tool set and clipboard.
 if(new URLSearchParams(location.search).has('video')){
  document.body.classList.add('video-editor');
- const style=document.createElement('style');style.textContent='body.video-editor #sidebar,body.video-editor #menu,body.video-editor .map-file-actions,body.video-editor #model-export{display:none!important}body.video-editor main{grid-template-columns:minmax(0,1fr)}';document.head.append(style);
+ const style=document.createElement('style');style.textContent='body.video-editor #sidebar,body.video-editor #menu,body.video-editor .map-file-actions,body.video-editor #model-export,body.video-editor #capture-mmd-stage{display:none!important}body.video-editor main{grid-template-columns:minmax(0,1fr)}';document.head.append(style);
  let videoActors=[];
  let videoReady=false,videoEditSignature='';
  window.GTMapVideo={

@@ -41,7 +41,10 @@ function syncColosseumLanguage(){
 }
 function open(){
   const next=readRoute();if(route&&encode(next)===encode(route))return;
-  if(active&&route)states[active]={...route};
+  if(active&&route){
+    states[active]={...route};
+    if(active==='map'&&route.kind==='mmd-stage')delete states.map.kind;
+  }
   document.body.classList.remove('map-presentation');document.body.classList.toggle('map-workspace',['map','video','online','colosseum'].includes(next.view));route=next;active=next.view;entity=resolveSelection(next);renderContext();
   renderTitle();
   for(const b of document.querySelectorAll('nav button')){b.setAttribute('aria-current',b.dataset.view===active?'page':'false');}
@@ -73,6 +76,18 @@ window.addEventListener('message',event=>{
   const data=event.data;
   if(data.type==='map-layout'&&active==='map'){document.body.classList.toggle('map-presentation',data.mode==='presentation');return;}
   if(data.type==='navigate'){
+    if(data.params?.kind==='mmd-stage'){
+      if(active==='mmd'&&data.view==='map'){
+        const saved=states.map;
+        const selection=data.selection?.map?data.selection:saved;
+        navigate({...selection,view:'map',kind:'mmd-stage'});
+        return;
+      }
+      if(active==='map'&&data.view==='mmd'){
+        navigate({...states.mmd,view:'mmd',kind:'mmd-stage'});
+        return;
+      }
+    }
     if(data.view==='mmd'&&active==='spine'&&data.selection?.folder==='character'&&data.selection.name){
       navigate({view:'mmd',...data.selection,...data.params});return;
     }

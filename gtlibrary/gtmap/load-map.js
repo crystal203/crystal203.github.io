@@ -1,7 +1,7 @@
-import {loadCore} from '../core/api.js';
+import {loadCore} from '../core/api.js?v=live-stage';
 import {decodeMap} from './decoder.js';
 /** Load a native map for any client, using the same resources as GTMap. */
-export async function loadMapRuntime(host,name,{signal,onProgress=()=>{},nativePrefabs=[]}={}){
+export async function loadMapRuntime(host,name,{signal,onProgress=()=>{},nativePrefabs=[],manual=false}={}){
  const base=new URL('../resources/map/',import.meta.url),url=p=>new URL(p,base);
  const json=async p=>{const r=await GTResources.fetch(url(p),{signal});if(!r.ok)throw Error('资源读取失败：'+p+' ('+r.status+')');return p.endsWith('.gz')?new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).json():r.json();};
  let runtime;
@@ -17,9 +17,10 @@ export async function loadMapRuntime(host,name,{signal,onProgress=()=>{},nativeP
  if(!Array.isArray(nativePrefabs)||nativePrefabs.length>64||nativePrefabs.some(key=>typeof key!=='string'||!Object.hasOwn(stateManifest.sets,key)))throw Error('原生 prefab 清单无效');
  await Promise.all([...new Set(nativePrefabs)].map(async key=>{const assets=await json(stateManifest.sets[key]);for(const [name,spec] of Object.entries(assets.templates)){if(gameplayEffects[name])throw Error('原生 prefab 名称冲突：'+name);gameplayEffects[name]={spec,assets:{...assets,sortingLayers:sorting.layers}};}}));
  signal?.throwIfAborted();onProgress('正在加载原生贴图与模型…');runtime=new core.MapRuntime(host);
+ if(manual)runtime.videoBridge.manual();
  const assets=core.assetsForMap({...pack,itemMetadata,vertexFormats,sortingLayers:sorting.layers,environment:{...pack.environment,pickups,animators,effects,states,gameplayEffects}},doc);
  for(const {assets:extra} of Object.values(gameplayEffects)){Object.assign(assets.textures,extra.textures);Object.assign(assets.materials,extra.materials);}
  await runtime.loadAssets(assets,p=>GTResources.image(url(p),{signal}));
- signal?.throwIfAborted();await runtime.build(doc,{loadCharacters:false});runtime.setGameplayMode(true);runtime.setEvents(false);runtime.setSelectionOutline(false);runtime.events.mapName=name;return {runtime,doc};
+ signal?.throwIfAborted();await runtime.build(doc,{loadCharacters:false});signal?.throwIfAborted();runtime.setGameplayMode(true);runtime.setEvents(false);runtime.setSelectionOutline(false);runtime.events.mapName=name;return {runtime,doc};
  }catch(e){runtime?.dispose();throw e;}
 }
