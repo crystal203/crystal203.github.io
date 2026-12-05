@@ -17,6 +17,7 @@ import {ShotScene} from '../../gtvideo/scene.js';
 import {AudioPlayback,audioEvents} from '../../gtvideo/audio.js';
 import {loadCatalog,searchClips} from '../../gtaudio/catalog.js';
 import {fxCatalog,fxCharacter,moduleChoices,fxActorOptions,fxTargetOptions} from '../../gtvideo/special-effects.js';
+import {resolveCharacter} from '../../gtfx/character-catalog.js';
 import {exportScope} from '../../gtvideo/export-scope.js';
 import {exportProject} from '../../gtvideo/export.js';
 import {readPose,poseDifference,poseProperties,recordValues,cameraValues} from '../../gtvideo/editing.js';
@@ -43,7 +44,7 @@ import {projectDocument} from '../../gtvideo/project-document.js';
 const $=id=>document.getElementById(id),el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
 let documentBusy=false,documentAbort,storyboardReview,authoringLive,liveVersion=0;
 let project,localProjects=[],shotId=null,mode='project',tab='shots',time=0,playing=false,playStart=0,freeCamera=true,selection=null,pixels=80,disposed=false,exporting=false,exportAbort,assetGeneration=0,historyBusy=false,autoKey=false,viewLocked=false,timelineSnap=true,inputGesture=null,inspectorAction=0;
-let maps,audio,registry,people,items,fxPeople,saveQueue=Promise.resolve(),pendingSaves=0,saveFailed=false,renderBusy=false,renderDirty=true,lastFrame=performance.now();
+let maps,audio,registry,people,items,saveQueue=Promise.resolve(),pendingSaves=0,saveFailed=false,renderBusy=false,renderDirty=true,lastFrame=performance.now();
 const previewFrame=document.createElement('canvas'),compositor=new ProjectCompositor();let cutTransitionRegions=new Map();
 const waveforms=new WaveformView($('timeline-scroll')),mapBrowser=new MapBrowser($('assets')),assetScroll=new Map(),assetLimits=new Map();let assetListKey='',favoritesOnly=false;try{favoritesOnly=localStorage.getItem('gtvideo.favorites-only')==='true';}catch{}
 const scenes=new Map(),undo=[],redo=[],sound=new AudioPlayback(),timelinePicked=new Map();let timelineScope='',rangeAnchor=null,timelineClipboard=null,exportShotId=null,audioTarget='audio',renderedAudioContext='',relatedAudioTab='basic';
@@ -233,7 +234,16 @@ function placePositionKey(track,time,value){if(track.property==='cameraPosition'
 function insertKey(){const t=editableTrack();if(!t||t.type!=='key')return;const existing=t.keys.find(key=>Math.abs(key.time-time)<1e-5);if(existing){selection={kind:'key',id:existing.id,track:t.id};renderTimeline();renderInspector();return;}checkpoint();placePositionKey(t,time,positionKeyValue(t,time));const k=t.keys.find(k=>Math.abs(k.time-time)<1e-5);selection={kind:'key',id:k.id,track:t.id};changed();}
 async function insertSegment(){const t=editableTrack();if(t?.property==='audio'){tab='audio';$('asset-search').value='';renderAssets();return;}const s=currentShot();if(!t||t.type!=='clip'||time>=s.duration)return;const existing=(stateSegmentKinds.has(t.property)||t.property==='gimmick')&&t.clips.find(clip=>Math.abs(clip.start-time)<1e-5);if(existing){selection={kind:'segment',id:existing.id,track:t.id};renderTimeline();renderInspector();syncControls();return;}let c={id:uid(),start:time,duration:Math.min(2,s.duration-time),value:'idle',speed:1,loop:true};
  if(stateSegmentKinds.has(t.property)&&t.target!=='camera'){const record=scenes.get(shotId)?.scene.records.get(t.target);c.value=clone(readPose(record)[t.property]);}
- if(t.property==='fx'){const r=scenes.get(shotId)?.scene.records.get(t.target);fxPeople??=await fxCatalog();const character=resolveFxCharacter(r?.character.settings.resource);if(!character)throw Error('此人物尚未在 GTFX 注册');const pack=await fxCharacter(character.id),choices=moduleChoices(pack,r.character.settings.resource);if(!choices.length)throw Error('此角色没有可调用的 GTFX 动作');Object.assign(c,{character:character.id,module:choices[0].id,appearance:r.character.settings.resource,duration:Math.min(choices[0].duration,s.duration-time),screenfx:true,continueFx:false,nativeDuration:choices[0].duration,takeover:fxTakeover({}),actor:{},target:'',targetOffset:[6,0,0],secondary:[]});}
+ if(t.property==='fx'){
+  const appearance=scenes.get(shotId)?.scene.records.get(t.target)?.character?.settings.resource;
+  const character=resolveCharacter((await fxCatalog()).characters,appearance);
+  if(!character)throw Error('此人物尚未在 GTFX 注册');
+  const pack=await fxCharacter(character.id);
+  if(currentShot()!==s||!s.tracks.includes(t))return;
+  const choice=moduleChoices(pack,appearance)[0];
+  if(!choice)throw Error('此角色没有可调用的 GTFX 动作');
+  Object.assign(c,{character:character.id,module:choice.id,appearance,duration:Math.min(choice.duration,s.duration-c.start),screenfx:true,continueFx:false,nativeDuration:choice.duration,takeover:fxTakeover({}),actor:{},target:'',targetOffset:[6,0,0],secondary:[]});
+ }
  if(t.property==='cameraEffect')Object.assign(c,{effect:'fadeIn',strength:1,color:'#000000',amount:1.5,frequency:12,radius:8,soft:true});
  if(t.property==='cameraProjection')c.value=scenes.get(shotId)?.scene.cameraState().nativeProjection??true;
  if(t.property==='follow'){const object=scenes.get(shotId)?.scene.timelineObjects()[0]?.id;if(!object)throw Error('请先实例化跟随对象');Object.assign(c,{object,offset:[0,0,0]});}
@@ -242,8 +252,6 @@ async function insertSegment(){const t=editableTrack();if(t?.property==='audio')
  if(t.property==='audio'){tab='audio';$('asset-search').value='';renderAssets();return;}
  if(!allowsOverlap(t.property))Object.assign(c,segmentPlacement(t.clips,time,c.duration,s.duration,frameTime()));checkpoint();t.clips.push(c);t.enabled=true;delete t.needsInitialValue;selection={kind:'segment',id:c.id,track:t.id};changed();
 }
-function resolveFxCharacter(resource){return fxPeople?.characters.find(c=>c.key===resource||c.members.some(m=>m.key===resource)||c.aliases?.includes(resource)||c.key===resource?.replace(/_\d+$/,''));}
-
 function selectionEntries(){
  const scope=project?.id+':'+mode+':'+shotId;if(scope!==timelineScope){timelineScope=scope;timelinePicked.clear();rangeAnchor=null;}
  if(!timelineKinds.has(selection?.kind)){timelinePicked.clear();rangeAnchor=null;return [];}
@@ -363,9 +371,33 @@ function inspectorSync(item){const control=el('button','同步此属性 ◆'),tr
 function button(text,fn){const b=el('button',text);b.onclick=run(fn);$('fields').append(b);return b;}
 function objectOptions(){return [{label:'偏移坐标',value:''},...(scenes.get(shotId)?.scene.timelineObjects()||[]).map(o=>({label:o.name,value:o.id,identity:instanceAlias(o.id)}))];}
 function releaseInstance(s,id){
- const own=s.tracks.filter(track=>track.target===id),removed=new Set(own.flatMap(track=>[track.id,...track.keys.map(key=>key.id),...track.clips.map(clip=>clip.id)])),instance=s.instances.find(instance=>instance.id===id),scene=scenes.get(s.id)?.scene,record=scene?.records.get(id);for(const track of s.tracks)if(track.property==='follow')for(const clip of track.clips)if(clip.object===id)removed.add(clip.id);freezeRemovedFollowKeys(removed);
- if(s.editorDrafts)for(const source of [id,instance?.object,record?.tile.id,record?.tile.character?.handle])if(source)delete s.editorDrafts[source];for(const removedId of removed){if(s.inspectorDrafts)delete s.inspectorDrafts[removedId];if(s.inspectorDraftTimes)delete s.inspectorDraftTimes[removedId];timelinePicked.delete(removedId);}for(const track of own)if(track.property==='fx')for(const clip of track.clips)scene?.disposeFx(clip.id);
- s.instances=s.instances.filter(instance=>instance.id!==id);s.tracks=s.tracks.filter(track=>track.target!==id);if(audioTarget===id){audioTarget='audio';renderAudioTargets();}const clearTarget=clip=>{if(clip.target===id)clip.target='';for(const target of clip.secondary||[])if(target.object===id)target.object='';};for(const track of s.tracks){if(track.property==='follow')track.clips=track.clips.filter(clip=>clip.object!==id);if(track.property==='fx')for(const clip of track.clips){clearTarget(clip);const draft=s.inspectorDrafts?.[clip.id];if(draft)clearTarget(draft);}if(['position','cameraPosition'].includes(track.property))for(const key of track.keys){if(key.trajectory?.type==='follow'&&key.trajectory.object===id)delete key.trajectory;const draft=s.inspectorDrafts?.[key.id];if(draft?.trajectory?.type==='follow'&&draft.trajectory.object===id)delete draft.trajectory;}}if(scene){scene.dialogues=scene.dialogues?.filter(clip=>clip.target!==record);scene.evaluationDirty=true;scene.dirtyTargets=null;}
+ const instance=s.instances.find(instance=>instance.id===id),scene=scenes.get(s.id)?.scene,record=scene?.records.get(id);
+ const targetsInstance=clip=>clip&&(clip.target===id||clip.secondary?.some(target=>target.object===id));
+ const removed=new Set(),discardDrafts=new Set();
+ for(const track of s.tracks){
+  if(track.target===id){removed.add(track.id);for(const key of track.keys)removed.add(key.id);}
+  for(const clip of track.clips){
+   if(track.target===id||track.property==='follow'&&clip.object===id||track.property==='fx'&&targetsInstance(clip))removed.add(clip.id);
+   else if(track.property==='fx'&&targetsInstance(s.inspectorDrafts?.[clip.id]))discardDrafts.add(clip.id);
+  }
+ }
+ freezeRemovedFollowKeys(removed);
+ for(const source of [id,instance?.object,record?.tile.id,record?.tile.character?.handle])if(source)delete s.editorDrafts?.[source];
+ for(const itemId of [...removed,...discardDrafts]){
+  delete s.inspectorDrafts?.[itemId];delete s.inspectorDraftTimes?.[itemId];scene?.disposeFx(itemId);
+ }
+ for(const itemId of removed)timelinePicked.delete(itemId);
+ s.instances=s.instances.filter(instance=>instance.id!==id);
+ s.tracks=s.tracks.filter(track=>track.target!==id);
+ for(const track of s.tracks){
+  if(track.property==='follow'||track.property==='fx')track.clips=track.clips.filter(clip=>!removed.has(clip.id));
+  if(['position','cameraPosition'].includes(track.property))for(const key of track.keys){
+   if(key.trajectory?.type==='follow'&&key.trajectory.object===id)delete key.trajectory;
+   const draft=s.inspectorDrafts?.[key.id];if(draft?.trajectory?.type==='follow'&&draft.trajectory.object===id)delete draft.trajectory;
+  }
+ }
+ if(audioTarget===id){audioTarget='audio';renderAudioTargets();}
+ if(scene){scene.dialogues=scene.dialogues?.filter(clip=>clip.target!==record);scene.sampleTracks=null;scene.positionSampler=null;}
 }
 
 async function editObject(record,property,value){
@@ -434,8 +466,8 @@ function buildInspector(){
   box.append(el('h3',project.shots.find(s=>s.id===item.shot)?.name||'剪辑'));for(const [key,label,min,max] of [['start','开始',0,36000],['in','入点',0,item.out-frameTime()*Math.abs(item.rate)],['out','出点',item.in+frameTime()*Math.abs(item.rate),project.shots.find(s=>s.id===item.shot).duration],['rate','速度',-8,8],['layer','图层',0,31],['opacity','不透明度',0,1],['volume','镜头音量',0,4]])field(label,item[key],value=>{if(key==='rate'&&Math.abs(value)<.01)throw Error('镜头速度须大于 0.01 或小于 -0.01');change(key)(value);},{type:'number',min,max,step:key==='layer'?1:.01});const rate=Math.abs(item.rate||1),sourceDuration=project.shots.find(shot=>shot.id===item.shot).duration;field('帧数',Math.max(1,Math.round((item.out-item.in)/rate*project.fps)),value=>{if(item.rate<0)item.in=item.out-value/project.fps*rate;else item.out=item.in+value/project.fps*rate;const input=box.querySelector('[data-field-label="'+(item.rate<0?'入点':'出点')+'"]');input.value=item.rate<0?item.in:item.out;update({inspector:false});},{type:'number',min:1,max:Math.floor((item.rate<0?item.out:sourceDuration-item.in)/rate*project.fps+1e-6),step:1});field('停用',item.muted,change('muted'),{type:'checkbox'});transitionControls(item);button('编辑镜头',()=>selectShot(item.shot));return;
  }
  if(selection.kind==='object'){
-  box.append(el('h3',item.tile.name));const instance=s.instances.find(i=>i.object===item.tile.id||i.id===selection.id);
-  if(!instance)button('实例化',()=>instantiateObject(item.tile.id,item.tile.name));else button('移出时间轴',()=>{checkpoint();const scene=scenes.get(shotId)?.scene;scene?.runtime.selectTiles([]);releaseInstance(s,instance.id);selection=null;timelinePicked.clear();rangeAnchor=null;scene?.setTrajectoryPreview(null);update({assets:tab==='objects'});renderTargets();renderInspector();syncControls();});
+  box.append(el('h3',item.tile.name));const instance=instanceFor(item);
+  if(!instance)button('实例化',()=>instantiateObject(item.tile.id,item.tile.name));else button('移出时间轴',async()=>{while(renderBusy)await new Promise(resolve=>setTimeout(resolve,10));if(currentShot()!==s||!s.instances.includes(instance))return;checkpoint();const scene=scenes.get(shotId)?.scene;scene?.runtime.selectTiles([]);releaseInstance(s,instance.id);selection=null;timelinePicked.clear();rangeAnchor=null;scene?.setTrajectoryPreview(null);changed({assets:tab==='objects'});renderTargets();});
   const place=(property,row)=>propertyTrack(row,instance?.id,property,item);
   const objectVector=(label,property,value,onChange)=>{vector(label,value,onChange);place(property,box.lastElementChild);},objectField=(label,property,value,options={})=>{const input=field(label,value,v=>editObject(item,property,v),options);place(property,input.parentElement);};
   objectVector('位置','position',[item.position.x,item.position.y,-item.position.z],v=>editObject(item,'position',v));objectVector('旋转','rotation3D',readPose(item).rotation3D,v=>editObject(item,'rotation3D',v));objectVector('缩放','scale',item.scale.toArray(),v=>{if(v.some(n=>n<=0))throw Error('缩放须大于零');return editObject(item,'scale',v);});objectField('显示','visible',item.visible,{type:'checkbox'});
@@ -497,7 +529,24 @@ function splitTimelineBatch(entries){
  }
  setTimelinePicked(selected);changed();
 }
-function removeSelection(){if(selection?.kind==='gap')return;const batch=selectionEntries();if(batch.length>1){removeTimelineBatch(batch);return;}if(selection?.kind==='object'&&!canEdit())return;const item=selected();if(!item)return;if(selection.kind==='track'&&item.property==='audio'){removeAudioLane(item);return;}checkpoint();if(['track','segment'].includes(selection.kind))freezeRemovedFollowKeys(new Set([selection.id]));if(selection.kind==='object'){const s=currentShot(),scene=scenes.get(shotId).scene,handle=item.tile.character?.handle;s.actors=s.actors.filter(a=>a.id!==handle);scene.runtime.selectTiles([item.tile.id]);scene.runtime.deleteSelection();s.edits=scene.runtime.captureEdits();s.edits.snapshots=s.edits.snapshots.filter(snapshot=>snapshot.id!==item.tile.id||!handle||!String(item.tile.id).startsWith('preview-character:'));for(const instance of [...s.instances])if(instance.object===item.tile.id||instance.object===handle)releaseInstance(s,instance.id);scene.refreshRecords();scene.captureDocument();}else if(selection.kind==='cut')project.clips=project.clips.filter(c=>c!==item);else if(selection.kind==='audio')project.audio=project.audio.filter(c=>c!==item);else if(selection.kind==='shot'){project.shots=project.shots.filter(s=>s!==item);project.clips=project.clips.filter(c=>c.shot!==item.id);invalidate(item.id);shotId=project.shots[0]?.id||null;}else if(selection.kind==='track'){item.keys=[];item.clips=[];delete item.needsInitialValue;}else{const t=currentTrack();t.keys=t.keys.filter(k=>k!==item);t.clips=t.clips.filter(c=>c!==item);}selection=null;changed({assets:true});renderTargets();}
+const removeSelection=run(async()=>{
+ if(selection?.kind==='gap')return;
+ const batch=selectionEntries();if(batch.length>1){removeTimelineBatch(batch);return;}
+ const item=selected();if(!item)return;
+ if(selection.kind==='object'){
+  if(!canEdit())return;
+  while(renderBusy)await new Promise(resolve=>setTimeout(resolve,10));
+  if(!canEdit()||selected()!==item)return;
+ }
+ if(selection.kind==='track'&&item.property==='audio'){removeAudioLane(item);return;}
+ checkpoint();if(['track','segment'].includes(selection.kind))freezeRemovedFollowKeys(new Set([selection.id]));
+ if(selection.kind==='object'){
+  const s=currentShot(),scene=scenes.get(shotId).scene,handle=item.tile.character?.handle;
+  for(const instance of [...s.instances])if(instance.object===item.tile.id||instance.object===handle)releaseInstance(s,instance.id);
+  s.actors=s.actors.filter(a=>a.id!==handle);scene.runtime.selectTiles([item.tile.id]);scene.runtime.deleteSelection();s.edits=scene.runtime.captureEdits();s.edits.snapshots=s.edits.snapshots.filter(snapshot=>snapshot.id!==item.tile.id||!handle||!String(item.tile.id).startsWith('preview-character:'));scene.refreshRecords();scene.captureDocument();
+ }else if(selection.kind==='cut')project.clips=project.clips.filter(c=>c!==item);else if(selection.kind==='audio')project.audio=project.audio.filter(c=>c!==item);else if(selection.kind==='shot'){project.shots=project.shots.filter(s=>s!==item);project.clips=project.clips.filter(c=>c.shot!==item.id);invalidate(item.id);shotId=project.shots[0]?.id||null;}else if(selection.kind==='track'){item.keys=[];item.clips=[];delete item.needsInitialValue;}else{const t=currentTrack();t.keys=t.keys.filter(k=>k!==item);t.clips=t.clips.filter(c=>c!==item);}
+ selection=null;changed({assets:true});renderTargets();
+});
 function duplicateShot(){const s=currentShot();if(!s)return;checkpoint();const copy=clone(s),ids=new Map();copy.id=uid();delete copy.inspectorDrafts;delete copy.inspectorDraftTimes;copy.name+=' 副本';for(const a of copy.actors){const old=a.id;a.id=uid();ids.set(old,a.id);ids.set('preview-character:'+old,'preview-character:'+a.id);}if(copy.editorDrafts)copy.editorDrafts=Object.fromEntries(Object.entries(copy.editorDrafts).map(([object,draft])=>[ids.get(object)||object,draft]));for(const instance of copy.instances){instance.object=ids.get(instance.object)||instance.object;const old=instance.id;instance.id=uid();ids.set(old,instance.id);}for(const t of copy.tracks){const previous=t.id;t.id=uid();ids.set(previous,t.id);t.target=ids.get(t.target)||t.target;for(const k of t.keys){const previous=k.id;k.id=uid();ids.set(previous,k.id);}for(const c of t.clips){const previous=c.id;c.id=uid();ids.set(previous,c.id);if(c.object)c.object=ids.get(c.object)||c.object;if(c.target)c.target=ids.get(c.target)||c.target;for(const x of c.secondary||[])x.object=ids.get(x.object)||x.object;}}for(const track of copy.tracks)for(const key of track.keys){if(key.trajectory){key.trajectory.to=ids.get(key.trajectory.to)||key.trajectory.to;if(key.trajectory.type==='follow')key.trajectory.object=ids.get(key.trajectory.object)||key.trajectory.object;}}for(const track of copy.tracks)for(const key of track.keys)if(key.follow)key.follow={track:ids.get(key.follow.track)||key.follow.track,clip:ids.get(key.follow.clip)||key.follow.clip};project.shots.push(copy);shotId=copy.id;selection={kind:'shot',id:copy.id};changed({assets:true});renderTargets();}
 function duplicateSelection(){if(selection?.kind==='gap')return;const batch=selectionEntries();if(batch.length>1)return duplicateTimelineBatch(batch);if(selection?.kind==='object'){if(!canEdit())return;copyObjects();return pasteObjects();}const item=selected();if(!item)return;if(selection.kind==='shot')return duplicateShot();checkpoint();const c=clone(item);c.id=uid();delete c.initial;if(selection.kind==='cut'){c.start=clipEnd(item);project.clips.push(c);}else if(selection.kind==='audio'){c.start=item.start+item.duration;project.audio.push(c);}else if(selection.kind==='key'){c.time=clamp(item.time+frameTime(),0,currentShot().duration);if(c.time===item.time)return;if(positionCycles([{kind:'key',track:currentTrack().id,model:currentTrack(),item:c}]))throw Error('位置跟随不能形成循环');currentTrack().keys.push(c);currentTrack().keys.sort((a,b)=>a.time-b.time);}else if(selection.kind==='segment'){if(item.start+item.duration*2>currentShot().duration)throw Error('镜头剩余时长不足');c.start=item.start+item.duration;currentTrack().clips.push(c);}else return;selection.id=c.id;changed();}
 function splitSelection(){

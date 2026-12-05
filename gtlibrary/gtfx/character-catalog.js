@@ -3,7 +3,11 @@ export function groupCharacters(catalog,families){
  const entries=new Map(catalog.characters.map(c=>[c.id,c]));
  return families.characters.map(f=>({...entries.get(f.id),...f,members:f.members.map(id=>entries.get(id)).filter(Boolean)}));
 }
-export function resolveCharacter(characters,id){return characters.find(c=>c.id===id||c.key===id||c.members.some(m=>m.id===id||m.key===id)||c.aliases.includes(id));}
+export function resolveCharacter(characters,id){
+ if(!id)return undefined;
+ const exact=characters.find(c=>c.id===id||c.key===id||c.members.some(m=>m.id===id||m.key===id)||c.aliases.includes(id));
+ return exact||characters.find(c=>appearanceKind(c,id))||characters.find(c=>c.key===id.replace(/_\d+$/,''));
+}
 /** Namespace resources before combining manifests: older exports can reuse local keys. */
 export function mergeCharacterIndexes(character,indexes){
  const merged={...indexes[0],character:character.id,effects:[],textures:{},sprites:{},meshes:{}},effects=new Map();

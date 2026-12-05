@@ -7,6 +7,7 @@ import {equipmentCatalog} from './equipment-ui.js';
 import {itemCatalog,itemClipboard} from './item-browser.js';
 import {loadCatalog} from '../gtaudio/catalog.js';
 import {fxCatalog,fxCharacter,moduleChoices} from './special-effects.js';
+import {resolveCharacter} from '../gtfx/character-catalog.js';
 import {relatedCharacterAudio} from './related-audio.js';
 import {expressionChoices} from './expressions.js';
 const root=new URL('../',import.meta.url),cache=new Map();
@@ -34,7 +35,14 @@ export class AuthoringRuntime {
    if(track.property==='direction'&&!['front','back','left','right'].includes(clip.value))throw new AuthoringError('INVALID_ARGUMENT','朝向须为 front/back/left/right');
    if(track.property==='equipment'){const catalog=await equipmentCatalog(),slots=new Set(entry?.skeleton.slots.map(slot=>GTEquipment.slotKey(slot.data.name))||[]);for(const [slot,id] of Object.entries(clip.value||{}))if(!slots.has(slot)||id!==0&&!catalog.byId.has(id))throw new AuthoringError('RESOURCE_NOT_FOUND','装备槽位或装备不存在',{slot,id});}
    if(track.property==='gimmick'){const group=scene.gimmickControls(record).find(g=>g.id===(clip.group||track.gimmickGroup));if(!group||!group.options.some(o=>String(o.value)===String(clip.value)))throw new AuthoringError('RESOURCE_NOT_FOUND','机关状态不存在');clip.group=group.id;}
-   if(track.property==='fx'){const pack=await fxCharacter(clip.character),choice=moduleChoices(pack,clip.appearance||entry?.settings.resource).find(m=>m.id===clip.module);if(!choice)throw new AuthoringError('RESOURCE_NOT_FOUND','GTFX 模块不存在',{character:clip.character,module:clip.module});const matches=pack.character.members.some(m=>m.key===entry?.settings.resource)||pack.profile.appearances.includes(entry?.settings.resource);if(!matches)throw new AuthoringError('TRACK_TYPE_MISMATCH','GTFX 角色与轨道人物不符');clip.nativeDuration=choice.duration;clip.appearance??=entry.settings.resource;if(clip.speed<0&&clip.reverseFrom===undefined)clip.reverseFrom=Math.min(choice.duration,(clip.in||0)+clip.duration*Math.abs(clip.speed));}
+   if(track.property==='fx'){
+    const pack=await fxCharacter(clip.character),resource=entry?.settings.resource;
+    const character=resolveCharacter((await fxCatalog()).characters,resource);
+    if(!entry||character?.id!==pack.character.id&&!pack.profile.appearances.includes(resource))throw new AuthoringError('TRACK_TYPE_MISMATCH','GTFX 角色与轨道人物不符');
+    const choice=moduleChoices(pack,clip.appearance||resource).find(m=>m.id===clip.module);
+    if(!choice)throw new AuthoringError('RESOURCE_NOT_FOUND','GTFX 模块不存在',{character:clip.character,module:clip.module});
+    clip.nativeDuration=choice.duration;clip.appearance??=resource;if(clip.speed<0&&clip.reverseFrom===undefined)clip.reverseFrom=Math.min(choice.duration,(clip.in||0)+clip.duration*Math.abs(clip.speed));
+   }
   }return clip;
  }
  context(){return {resource,begin:()=>this.clear(),resetShot:async shot=>{this.scenes.get(shot.id)?.dispose();this.scenes.delete(shot.id);},instantiate:async(shot,id,name)=>{const {scene,record}=await this.object(shot,id),instance=instantiate(shot,record.tile.id,name||record.tile.name,record.character?'character':record.itemSettings?'item':record.door||record.gimmick?'gimmick':'object');scene.syncInstances();return instance;},createObject:async(shot,op)=>{
@@ -48,7 +56,11 @@ export class AuthoringRuntime {
   if(kind==='project')return {...inspectAuthoringProject(project),revision:await projectRevision(project)};if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isInteger(offset)||offset<0)throw new AuthoringError('INVALID_ARGUMENT','分页参数无效');const p=validateProject(project),shot=p.shots.find(s=>s.id===shotId);if(!shot)throw new AuthoringError('SHOT_NOT_FOUND','需要 shot ID');this.clear();try{
    if(kind==='tracks')return shot.tracks.filter(t=>(!target||t.target===target)&&(!property||t.property===property)).slice(offset,offset+limit);
    const scene=await this.scene(shot);if(kind==='objects'){const seen=new Set(),all=[...scene.records.values()].filter(record=>!record.deleted&&!seen.has(record.tile.id)&&seen.add(record.tile.id)).filter(record=>(record.tile.name+' '+record.tile.id).toLowerCase().includes(query.toLowerCase()));return {total:all.length,objects:all.slice(offset,offset+limit).map(record=>({id:record.tile.id,instance:shot.instances.find(i=>i.object===record.tile.id)?.id,name:record.tile.name,kind:record.character?'character':record.itemSettings?'item':record.door||record.gimmick?'gimmick':'object',position:readPose(record).position,visible:record.visible,canAnchor:record.visible}))};}
-   const {record}=await this.object(shot,target),entry=record.character;if(kind==='choices')return {target,actions:entry?GTEquipment.actionNames(entry.skeleton.data.animations.map(a=>a.name)):[],expressions:[...new Set(['idle',...expressionChoices(record)])],subAnimations:entry?.skeleton.data.animations.filter(a=>a.name.startsWith('[sub]')).map(a=>a.name)||[],skins:entry?.skeleton.data.skins.map(s=>s.name)||[],equipmentSlots:entry?[...new Set(entry.skeleton.slots.map(s=>GTEquipment.slotKey(s.data.name)).filter(s=>/weapon|item/.test(s)))]:[],gimmicks:scene.gimmickControls(record),fxCharacters:entry?(await fxCatalog()).characters.filter(c=>c.members.some(m=>m.key===entry.settings.resource)).map(c=>({id:c.id,name:c.name})):[]};
+   const {record}=await this.object(shot,target),entry=record.character;
+   if(kind==='choices'){
+    const character=entry&&resolveCharacter((await fxCatalog()).characters,entry.settings.resource);
+    return {target,actions:entry?GTEquipment.actionNames(entry.skeleton.data.animations.map(a=>a.name)):[],expressions:[...new Set(['idle',...expressionChoices(record)])],subAnimations:entry?.skeleton.data.animations.filter(a=>a.name.startsWith('[sub]')).map(a=>a.name)||[],skins:entry?.skeleton.data.skins.map(s=>s.name)||[],equipmentSlots:entry?[...new Set(entry.skeleton.slots.map(s=>GTEquipment.slotKey(s.data.name)).filter(s=>/weapon|item/.test(s)))]:[],gimmicks:scene.gimmickControls(record),fxCharacters:character?[{id:character.id,name:character.name}]:[]};
+   }
    if(kind==='fxModules'){const pack=await fxCharacter(query||entry?.settings.resource);return {character:pack.character.id,modules:moduleChoices(pack,entry?.settings.resource).slice(offset,offset+limit).map(m=>({id:m.id,name:m.name,duration:m.duration}))};}
    if(kind==='pose')return readPose(record);throw new AuthoringError('INVALID_ARGUMENT','未知查询类型');
   }finally{this.clear();}

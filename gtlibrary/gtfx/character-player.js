@@ -15,6 +15,10 @@ async function read(url,type='text'){
  const response=await GTResources.fetch(url);if(!response.ok)throw Error('人物资源读取失败：'+url);return response[type]();
 }
 let bootstrap;
+export function resolveCharacterSkin(skins,preferred,fallback){
+ return [preferred,fallback].find(skin=>skins.includes(skin))||skins.find(skin=>skin!=='default')||'default';
+}
+
 function scripts(){return bootstrap||(bootstrap=(async()=>{
  for(const [path,key] of [['vendor/spine-webgl.js','spine'],['gtasset/core.js','GTSpineCore'],['gtasset/equipment.js','GTEquipment']]){
   if(globalThis[key])continue;
@@ -51,7 +55,7 @@ export class FxCharacterPlayer {
   if(!this.items){this.items=(async()=>{const data=await read(asset('gtatlas/assets/items.json'),'json'),image=await GTResources.image(asset('gtatlas/assets/'+data.meta.image));const texture=SpineThreeRenderer.texture(spine,image);if(this.disposed){texture.dispose();throw Error('人物播放器已关闭');}return {data,image,texture};})().catch(error=>{this.items=null;throw error;});}
   const items=await this.items;if(token!==this.token||this.disposed)return null;
   const skeleton=GTSpineCore.createInstance(spine,decoded.data),skins=decoded.data.skins.map(s=>s.name);
-  skin=skins.includes(skin)?skin:skins.includes(profile.defaultSkin)?profile.defaultSkin:skins.find(s=>s!=='default')||'default';
+  skin=resolveCharacterSkin(skins,skin,profile.defaultSkin);
   skeleton.setSkinByName(skin);skeleton.setSlotsToSetupPose();
   const equipment=new GTEquipment.Equipment(skeleton),weaponSlots=mainWeaponSlots(profile.weaponType,profile.weaponSlots).map(number=>skeleton.slots.find(s=>new RegExp(`^\\[base\\]weapon${number}_${view}$`).test(s.data.name)));
   if(weaponSlots.some(slot=>!slot))throw Error('缺少 '+appearance+' 原生武器挂点');
