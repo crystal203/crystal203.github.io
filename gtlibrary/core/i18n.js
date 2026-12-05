@@ -199,11 +199,17 @@
   }
   function loadAppCatalog() {
     if (!downloads.has(appCatalog)) {
-      downloads.set(appCatalog, fetch(new URL(appCatalog, document.baseURI)).then(response => {
+      const url = new URL(appCatalog, document.baseURI);
+      const read = async cache => {
+        const response = await fetch(url, {cache});
         if (!response.ok) throw Error('Locale catalog: HTTP ' + response.status);
-        return response.json();
-      }).catch(error => {
+        const data = await response.json();
+        if (!data?.text || !data?.patterns) throw Error('Invalid locale catalog: ' + url.pathname);
+        return data;
+      };
+      downloads.set(appCatalog, read('default').catch(() => read('reload')).catch(error => {
         downloads.delete(appCatalog);
+        console.warn(error);
         throw error;
       }));
     }
@@ -262,13 +268,15 @@
       global.parent.addEventListener(eventName, onParentChange);
       void sync(parentI18n.locale);
     });
-  } else if (hostOrigin) {
+  }
+  if (hostOrigin) {
     global.addEventListener('message', event => {
       if (event.source !== global.parent || event.origin !== hostOrigin || event.data?.channel !== 'gt-library' ||
           event.data?.type !== 'language' || !['en', 'zh-CN'].includes(event.data.locale)) return;
-      void sync(event.data.locale);
+      const next = event.data.locale;
+      if (next !== locale || next === 'en' && !messages) void sync(next);
     });
-  } else if (!hostLanguage) global.addEventListener('storage', event => {
+  } else if (!hostLanguage && !parentI18n) global.addEventListener('storage', event => {
     if (event.key === storageKey || event.key === null) void sync(readPreference());
   });
   function start() {

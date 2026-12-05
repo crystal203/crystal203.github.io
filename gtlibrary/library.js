@@ -36,7 +36,7 @@ function renderContext(){
 function syncColosseumLanguage(){
   if(active!=='colosseum'||!frame)return;
   const origin=new URL(frame.src).origin;
-  if(origin!==location.origin)frame.contentWindow?.postMessage(
+  frame.contentWindow?.postMessage(
     {channel:'gt-library',type:'language',locale:GTI18n.locale},origin);
 }
 function open(){
