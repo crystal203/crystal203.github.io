@@ -30,7 +30,13 @@
         var hero = wikiCatalog && app.model && app.model.folder !== 'custom' && GTWikiCatalog.resolve(wikiCatalog,{name:app.model.name,skin:app.skeleton && app.skeleton.skin && app.skeleton.skin.name});
         $('wikiEntry').hidden = !hero;
         $('wikiEntry').onclick = hero ? function(){GTBridge.navigate('wiki',{hero:hero.id});} : null;
+        $('mmdEntry').hidden = !(app.folder==='character' && app.model?.folder==='character' && app.skeleton);
       }
+
+      $('mmdEntry').onclick = function(){
+        if(this.hidden)return;
+        GTBridge.navigate('mmd',{folder:'character',name:app.model.name,skin:app.skeleton.skin?.name||''},{direction:app.variant});
+      };
 
       var canvas = $("canvas");
       var stage = $("stage");
@@ -2429,6 +2435,7 @@
         if (!app.skeleton) return;
         app.skeleton.setSkinByName($("skinSelector").value);
         app.skeleton.setSlotsToSetupPose();
+        if(app.model?.folder==='character')GTBridge.selection({folder:'character',name:app.model.name,skin:app.skeleton.skin?.name||''});
         updateWikiEntry();
       });
 

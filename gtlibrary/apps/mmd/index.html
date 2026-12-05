@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>舞蹈 · gtMMD</title>
+  <link rel="stylesheet" href="style.css?v=face-gain">
+  <link rel="stylesheet" href="../../shared/theme.css">
+  <link rel="stylesheet" href="../../shared/favorites.css">
+</head>
+<body data-app="mmd">
+<main>
+  <section class="panel picker" aria-label="选角">
+    <h2>角色</h2>
+    <input id="search" type="search" placeholder="搜索角色、时装或内码" aria-label="搜索角色、时装或内码" autocomplete="off" disabled>
+    <div id="characters" class="characters"></div>
+    <label id="stageField" class="field" hidden><span>形态</span><select id="heroStage"></select></label>
+    <label class="field"><span>皮肤</span><select id="skin" data-favorite-scope="spine/skin" disabled></select></label>
+  </section>
+  <section class="panel viewer" aria-label="预览">
+    <header><h2 id="actorName">预览</h2><output id="yaw"></output></header>
+    <div id="stage" class="stage" tabindex="0" aria-label="拖动或按左右方向键旋转人物">
+      <canvas id="actor" width="460" height="370"></canvas>
+      <p id="status" role="status">正在加载角色…</p>
+    </div>
+    <fieldset id="viewControls" class="group" disabled>
+      <div class="bar">
+        <label for="angle">旋转</label><input id="angle" type="range" min="0" max="360" step=".1" value="32">
+        <label class="check"><input id="orbit" type="checkbox"> 自动环绕</label>
+      </div>
+      <div class="bar">
+        <button id="play" type="button">暂停</button><input id="time" aria-label="动作进度" type="range" min="0" max="10000" value="0">
+        <output id="timeOut" class="time"></output>
+      </div>
+    </fieldset>
+    <div class="source">
+      <h2>3D 骨骼</h2>
+      <canvas id="source" width="360" height="156" aria-label="同步 3D 骨骼"></canvas>
+    </div>
+  </section>
+  <section class="panel controls" aria-label="动作、表情与导出">
+    <fieldset id="motionControls" class="group">
+      <legend>动作</legend>
+      <div class="row">
+        <select id="motion" aria-label="动作">
+          <option value="walk">步行</option><option value="rest">静止</option>
+          <option value="reach">BVH · 单臂前伸</option><option value="wavefile">VMD · WAVEFILE</option>
+        </select>
+        <button id="importButton" type="button">导入 BVH / VMD</button>
+        <input id="import" type="file" accept=".bvh,.vmd" multiple hidden>
+      </div>
+      <div id="vmdControls" class="clip-face" hidden>
+        <label class="check"><input id="followVmdFace" type="checkbox" checked> 跟随 VMD 表情</label>
+        <label id="vmdMouthField" class="field slider" hidden>
+          <span>口型幅度</span><input id="vmdMouthGain" type="range" min="0" max="200" step="5" value="100">
+          <output id="vmdMouthValue" for="vmdMouthGain">100%</output>
+        </label>
+        <label id="vmdGazeField" class="field slider" hidden>
+          <span>眼球幅度</span><input id="vmdGazeGain" type="range" min="0" max="200" step="5" value="100">
+          <output id="vmdGazeValue" for="vmdGazeGain">100%</output>
+        </label>
+      </div>
+      <p id="motionStatus" class="notice" role="status" hidden></p>
+    </fieldset>
+    <fieldset id="faceControls" class="group" disabled>
+      <legend>表情</legend>
+      <label class="field"><span>朝向</span><select id="faceDirection"><option value="both">正面与侧前</option><option value="front">正面</option><option value="side">侧前</option></select></label>
+      <div class="row"><button id="blinkNow" type="button">眨眼</button><label class="check"><input id="autoBlink" type="checkbox"> 自动眨眼</label></div>
+      <label class="field slider"><span>眼睑</span><input id="eyeLid" type="range" min="0" max="100" value="0"></label>
+      <label class="field slider"><span>眼球左右</span><input id="gazeX" type="range" min="-100" max="100" value="0"></label>
+      <label class="field slider"><span>眼球上下</span><input id="gazeY" type="range" min="-100" max="100" value="0"></label>
+      <label class="field"><span>口型</span><select id="vowel"><option value="">静止</option><option>A</option><option>E</option><option>I</option><option>O</option><option>U</option></select></label>
+      <label class="field slider"><span>开口</span><input id="mouthAmount" type="range" min="0" max="100" value="100"></label>
+      <button id="resetFace" type="button">重置表情</button>
+    </fieldset>
+    <fieldset id="exportControls" class="group" disabled>
+      <legend>导出</legend>
+      <div class="grid">
+        <label class="field"><span>格式</span><select id="format"><option value="gif">GIF</option><option value="mp4">MP4 · H.264</option><option value="mov">MOV · H.264</option><option value="png">PNG 序列 ZIP</option></select></label>
+        <label class="field"><span>帧率</span><input id="fps" type="number" min="1" max="100" value="30"></label>
+        <label class="field"><span>尺寸</span><select id="size"><option value="1">460 × 370</option><option value="2">920 × 740</option><option value="3">1380 × 1110</option></select></label>
+        <label class="field"><span>背景</span><input id="background" type="color" value="#00ff00"></label>
+        <label class="field"><span>起点（秒）</span><input id="start" type="number" min="0" step="any" value="0"></label>
+        <label class="field"><span>终点（秒）</span><input id="end" type="number" min="0" step="any" value="1.2"></label>
+      </div>
+      <label class="check"><input id="transparent" type="checkbox" checked> 透明背景</label>
+      <div class="row"><button id="export" class="primary" type="button">导出</button><a id="download" download hidden></a></div>
+    </fieldset>
+    <div id="exportProgress" class="row" hidden><progress id="progress" max="1" value="0"></progress><button id="cancel" type="button">取消</button></div>
+    <p id="exportStatus" class="notice" role="status" hidden></p>
+  </section>
+</main>
+<script src="../../core/i18n.js"></script>
+<script src="../../core/cache-version.js"></script>
+<script src="../../core/delivery-config.js"></script>
+<script src="../../core/delivery.js"></script>
+<script src="../../core/resources.js"></script>
+<script src="../../core/wiki-catalog.js"></script>
+<script src="../../core/aliases.js"></script>
+<script src="../../core/favorites.js"></script>
+<script src="../../core/bridge.js"></script>
+<script src="../../gtatlas/core.js"></script>
+<script src="../../gtasset/core.js"></script>
+<script src="../../vendor/spine-webgl.js?v=3.8-utf8"></script>
+<script type="module" src="app.mjs?v=face-gain"></script>
+</body>
+</html>

@@ -13,7 +13,8 @@
   }
   function route(entity,view){
     if(!entity)return {view};
-    const target=entity[view];if(!target)return null;
+    const target=view==='mmd'&&entity.spine?.folder==='character'?entity.spine:entity[view];
+    if(!target)return null;
     return {view,resource:entity.id,...target};
   }
   let pending;

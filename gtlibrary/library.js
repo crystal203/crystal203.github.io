@@ -1,5 +1,5 @@
 import {loadCatalog,catalogEntities} from './gtaudio/catalog.js';
-const $=id=>document.getElementById(id),views=['atlas','spine','fx','map','video','online','colosseum','wiki','audio'],titles={atlas:'图集',spine:'像素动画',fx:'特效',map:'地图',video:'动画',online:'在线玩',colosseum:'圆形角斗场',wiki:'角色图鉴',audio:'音频'};
+const $=id=>document.getElementById(id),views=['atlas','spine','fx','map','video','mmd','online','colosseum','wiki','audio'],titles={atlas:'图集',spine:'像素动画',fx:'特效',map:'地图',video:'动画',mmd:'舞蹈',online:'在线玩',colosseum:'圆形角斗场',wiki:'角色图鉴',audio:'音频'};
 let registry=null,mapEntities=[],resourceEntities=[],wikiCatalog=null,wikiEntities=[],audioEntities=[];
 function rebuildSearch(){
  const people=registry?Object.values(registry.entities):[],keys=new Set();
@@ -31,7 +31,7 @@ function renderTitle(){
 function renderContext(){
   $('context').textContent=active==='online'?'在线玩 · 世界 1 / 1-1 旅馆':entity?GTI18n.name(GTI18n.entityCode(entity),entity.name)+' · '+entity.id:'浏览全部资源';
   $('related').replaceChildren();
-  if(entity)for(const view of (entity.audio?['audio']:entity.map?['map']:views.filter(v=>!['map','video','online','colosseum','audio'].includes(v)))){const b=document.createElement('button'),target=GTRegistry.route(entity,view);b.textContent=titles[view]+(target?'':' · 暂无');b.disabled=!target;b.title=target?'打开关联的'+titles[view]:'索引中没有对应资源';b.onclick=()=>navigate(target);$('related').append(b);}
+  if(entity)for(const view of (entity.audio?['audio']:entity.map?['map']:views.filter(v=>!['map','video','online','colosseum','audio'].includes(v)))){if(view==='mmd'&&active===view)continue;const b=document.createElement('button'),target=GTRegistry.route(entity,view);b.textContent=titles[view]+(target?'':' · 暂无');b.disabled=!target;b.title=target?'打开关联的'+titles[view]:'索引中没有对应资源';b.onclick=()=>navigate(target);$('related').append(b);}
 }
 function syncColosseumLanguage(){
   if(active!=='colosseum'||!frame)return;
@@ -59,6 +59,9 @@ function open(){
 for(const b of document.querySelectorAll('nav button'))b.onclick=()=>{
   if(active===b.dataset.view)return;
   if(['online','video','colosseum'].includes(b.dataset.view)){navigate(states[b.dataset.view]||{view:b.dataset.view});return;}
+  if(b.dataset.view==='mmd'&&active==='spine'&&route.folder==='character'&&route.name){
+    navigate({view:'mmd',name:route.name,folder:route.folder,skin:route.skin});return;
+  }
   const related=GTRegistry.route(entity,b.dataset.view);
   if(entity&&!related){$('status').textContent='当前角色没有对应的'+titles[b.dataset.view]+'，已打开全部资源。';}
   const saved=states[b.dataset.view];navigate(saved&&(!entity||entity.map||b.dataset.view==='map'||saved.resource===entity.id||(b.dataset.view==='wiki'&&saved.hero===entity.wiki?.hero))?saved:related||{view:b.dataset.view});
@@ -69,7 +72,15 @@ window.addEventListener('message',event=>{
   if(encode(readRoute())!==encode(route))return;
   const data=event.data;
   if(data.type==='map-layout'&&active==='map'){document.body.classList.toggle('map-presentation',data.mode==='presentation');return;}
-  if(data.type==='navigate'){if(!registry)return;const selected=resolveSelection(data.selection),target=GTRegistry.route(selected,data.view);if(target)navigate({...target,...data.selection,...data.params});return;}
+  if(data.type==='navigate'){
+    if(data.view==='mmd'&&active==='spine'&&data.selection?.folder==='character'&&data.selection.name){
+      navigate({view:'mmd',...data.selection,...data.params});return;
+    }
+    if(!registry)return;
+    const selected=resolveSelection(data.selection),target=GTRegistry.route(selected,data.view);
+    if(target)navigate({...target,...data.selection,...data.params});
+    return;
+  }
   if(data.type==='selection'){
     const selected=resolveSelection({view:active,...data.selection});entity=selected;
     route={view:active,...data.selection,...(selected?{resource:selected.id}:{resource:''})};

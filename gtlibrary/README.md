@@ -1,6 +1,6 @@
 # 坎公资源库
 
-纯静态资源库，包含图集、像素动画、人物特效、地图、动画剪辑（GTVideo）、音频、角色图鉴和在线关卡预览。
+纯静态资源库，包含图集、像素动画、人物特效、地图、动画剪辑（GTVideo）、舞蹈（gtMMD）、音频、角色图鉴和在线关卡预览。
 
 右上角可切换简体中文和 English，语言偏好保存在当前浏览器。资源搜索同时接受已收录的中英文名称和内码。
 
@@ -10,7 +10,7 @@
 
 - `index.html`、`library.js`、`library.css`、`sw.js`：入口、导航与缓存。
 - `apps/`、`core/`、`shared/`、`vendor/`：各功能界面、公共模块、依赖和本地服务器。
-- `gtatlas/`、`gtasset/`、`gtfx/`、`gtmap/`、`gtaudio/`、`gtwiki/`、`gtonline/`、`resources/`：功能实现、运行素材和目录索引。
+- `gtatlas/`、`gtasset/`、`gtmmd/`、`gtfx/`、`gtmap/`、`gtaudio/`、`gtwiki/`、`gtonline/`、`resources/`：功能实现、运行素材和目录索引。
 
 `core/locales/ui-en.json` 配置英文界面文案。`core/locales/game-names.json` 根据 `E:/GTFiles/static_data_dec` 中的 `strings-zhCN.json` 和 `strings-enUS.json` 配置展示名称和游戏术语。`assets` 以资源内码为键，值依次为中文名、英文名。`terms` 以完整中文术语为键。缺少可靠英文对应的资源沿用现有名称或内码。
 
