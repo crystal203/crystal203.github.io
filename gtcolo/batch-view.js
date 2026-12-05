@@ -4,7 +4,7 @@ import {maxTrials,normalizeTolerances,toleranceFields} from './batch-simulation.
 const historyKey='gtcolo.batch.history.v1';
 const number=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const percent=new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:2});
-const date=new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'short'});
+
 const statusLabels={running:'正在模拟',complete:'模拟完成',cancelled:'已停止',error:'模拟中断'};
 const rate=(wins,total)=>total?percent.format(wins/total):'—';
 
@@ -139,13 +139,13 @@ export function bindBatchDialog(dialog,opener,getInput){
  function render(result){
   section.hidden=false;
   const label=result.error?`模拟中断 · ${result.error}`:statusLabels[result.status];
-  if(status.textContent!==label)status.textContent=label;
+  GTI18n.setText(status,label);
   bar.max=result.requested;bar.value=result.completed;
   toleranceSummary.hidden=!result.tolerances;
   if(result.tolerances){
    const summary=Object.entries(result.tolerances).map(([key,[min,max]])=>
     `${toleranceFields[key]} ${min===max?percent.format(min):`${percent.format(min)}–${percent.format(max)}`}`).join(' · ');
-   if(toleranceSummary.textContent!==summary)toleranceSummary.textContent=summary;
+   GTI18n.setText(toleranceSummary,summary);
   }
   const values={count:`${number.format(result.completed)} / ${number.format(result.requested)}`,
    blue:`${rate(result.wins[0],result.completed)} · ${number.format(result.wins[0])} 胜`,
@@ -156,6 +156,7 @@ export function bindBatchDialog(dialog,opener,getInput){
   renderHpHistogram(result.winnerHpHistogram);
  }
  function renderHistory(){
+  const date=new Intl.DateTimeFormat(GTI18n.locale,{dateStyle:'short',timeStyle:'short'});
   historyBody.replaceChildren();
   for(const run of history){
    const row=historyBody.insertRow();
@@ -165,6 +166,7 @@ export function bindBatchDialog(dialog,opener,getInput){
   find('details').hidden=!history.length;
  }
  renderHistory();
+ addEventListener('gt-language-change',renderHistory);
  opener.onclick=()=>dialog.showModal();
  find('[data-close]').onclick=()=>dialog.close();
  stop.onclick=()=>active?.cancel();

@@ -12,7 +12,8 @@ import {preBattleBuffs} from './buff-status.js';
 import {bindBatchDialog} from './batch-view.js';
 import {placeTeamPreset} from './team-presets.js';
 import {bindTeamPresets} from './team-presets-view.js';
-import {bindHeroPicker,heroAiLabel,heroLabels,heroLevelLabel} from './hero-picker.js';
+import {bindHeroPicker,heroAiLabel,heroLabels,heroLevelLabel,setHeroTitle} from './hero-picker.js';
+import {weaponNames} from './data/game-labels.js';
 const $=s=>document.querySelector(s);
 const [roster,options,equipmentCatalog]=await Promise.all(['roster','options','equipment'].map(name=>fetch(`data/${name}.json`).then(r=>r.json())));
 const bonusGroups=accountBonusSchema(roster,options);
@@ -135,7 +136,7 @@ function refreshAggro(){
  if(aggroPanel.hidden||!game||game.state==='formation')return;
  const observer=game.get(selected);
  const title=`${observer.team?'敌方':'我方'} · ${observer.hero.name}`;
- if(aggroTitle.textContent!==title)aggroTitle.textContent=title;
+ GTI18n.setText(aggroTitle,title);
  const enemies=game.units.filter(unit=>unit.team!==observer.team);
  for(const [index,enemy] of enemies.entries()){
   const row=aggroRows.rows[index]??aggroRows.insertRow();
@@ -144,7 +145,7 @@ function refreshAggro(){
   row.classList.toggle('locked',locked);
   const values=[`${index+1} · ${enemy.hero.name}`,dpsNumber.format(game.aggroValue(observer,enemy.id)),
    locked?'当前锁定':enemy.hp<=0?'阵亡':''];
-  for(const [cell,value] of values.entries())if(row.cells[cell].textContent!==value)row.cells[cell].textContent=value;
+  for(const [cell,value] of values.entries())GTI18n.setText(row.cells[cell],value);
  }
  while(aggroRows.rows.length>enemies.length)aggroRows.deleteRow(-1);
 }
@@ -442,7 +443,7 @@ $('#world').addEventListener('pointerup',e=>{
  if(cell>=0)placeSelected(u.team,cell);
 });
 $('#details').onclick=()=>{
- if(!game)return;const u=game.get(selected),h=u.hero,host=$('#character-content');host.replaceChildren();const title=document.createElement('h2');title.textContent=h.title;host.append(title);
+ if(!game)return;const u=game.get(selected),h=u.hero,host=$('#character-content');host.replaceChildren();const title=document.createElement('h2');setHeroTitle(title,h);host.append(title);
  const line=document.createElement('p');line.textContent=`${heroLevelLabel(h)} · ${heroLabels(h).join(' · ')} · 满突破 ${h.growth.limitBreaks} · 满祝福 ${h.growth.blessLevel} · 满刻印专武`;host.append(line);
  if(h.key==='invaderknight'){
   const setting=document.createElement('p');setting.textContent=`六星觉醒 · 黑暗球${u.bethDarkBall===false?'关闭':'启用'}`;host.append(setting);
@@ -453,7 +454,21 @@ $('#details').onclick=()=>{
  for(const [label,value] of details){const el=document.createElement('span');el.textContent=label+'　'+(typeof value==='number'?Math.round(value).toLocaleString():value);stats.append(el);}
  host.append(stats);
  if(game.state==='formation')appendOpeningBonuses(host,u);
- for(const skill of [...h.wiki.skills,{kind:'专武技能',...h.weapon.skill},...h.weapon.effects.map(s=>({kind:'专武效果',...s}))]){const heading=document.createElement('h3');heading.textContent=skill.kind+' · '+skill.name;const p=document.createElement('p');p.textContent=skill.description;host.append(heading,p);}
+ const skills=h.wiki.skills.map(skill=>h.key==='fallenqueen'&&skill.kind==='队长技能'?{...skill,name:'命运地平线'}:skill);
+ if(h.key==='bridge_driver')skills.push(
+  {kind:'普通攻击',name:'清理轨道咯！'},
+  {kind:'角色技能',name:'车票盖章，砰！'},
+  {kind:'队长技能',name:'列车出发啦！'}
+ );
+ const weapon=document.createElement('p');
+ weapon.textContent='专属武器 · '+weaponNames[h.key];
+ host.append(weapon);
+ const weaponSkill={kind:'专武技能',...h.weapon.skill};
+ if(h.key==='bridge_driver')weaponSkill.name='特快列车长';
+ for(const skill of [...skills,weaponSkill,...h.weapon.effects.map(s=>({kind:'专武效果',...s}))]){
+  const heading=document.createElement('h3');heading.textContent=skill.kind+' · '+skill.name;host.append(heading);
+  if(skill.description){const p=document.createElement('p');p.textContent=skill.description;host.append(p);}
+ }
  const note=document.createElement('p');note.textContent='美术和特效来自相邻 GTLibrary。战斗规则和校验范围见项目 README。';host.append(note);$('#character-dialog').showModal();
 };
 function appendOpeningBonuses(host,u){

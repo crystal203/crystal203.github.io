@@ -100,8 +100,13 @@ export function openEquipment(dialog,{catalog,placements,units,selected,onPrevie
  };
  function renderChoices() {
   const selectedId=getId(drafts[member],slot),query=search.value.trim().toLowerCase();
-  const rows=Object.values(catalog[group(slot)]).filter(row=>!query||`${row.name} ${row.id} ${[...row.options??[],...row.fixed??[]].map(r=>optionText(r,catalog)).join(' ')}`.toLowerCase().includes(query));
-  rows.sort((a,b)=>b.rarity-a.rarity||a.name.localeCompare(b.name,'zh-CN'));
+  const translate=GTI18n.translate;
+  const rows=Object.values(catalog[group(slot)]).filter(row=>{
+   if(!query)return true;
+   const labels=[row.name,...[...row.options??[],...row.fixed??[]].map(r=>optionText(r,catalog))];
+   return [String(row.id),...labels,...labels.map(translate)].some(label=>label.toLowerCase().includes(query));
+  });
+  rows.sort((a,b)=>b.rarity-a.rarity||translate(a.name).localeCompare(translate(b.name),GTI18n.locale));
   const available=[{id:0,name:'空槽'},...rows];
   choices.replaceChildren(...available.map(row=>{
    const b=button('',()=>setSlot(row.id),'gear-choice');
@@ -191,6 +196,8 @@ export function openEquipment(dialog,{catalog,placements,units,selected,onPrevie
   renderDetail();
  }
  search.oninput=()=>{choices.scrollTop=0;renderChoices();};
+ addEventListener('gt-language-change',renderChoices);
+ dialog.addEventListener('close',()=>removeEventListener('gt-language-change',renderChoices),{once:true});
  render();
  dialog.showModal();
 }

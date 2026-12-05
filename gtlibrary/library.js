@@ -33,6 +33,12 @@ function renderContext(){
   $('related').replaceChildren();
   if(entity)for(const view of (entity.audio?['audio']:entity.map?['map']:views.filter(v=>!['map','video','online','colosseum','audio'].includes(v)))){const b=document.createElement('button'),target=GTRegistry.route(entity,view);b.textContent=titles[view]+(target?'':' · 暂无');b.disabled=!target;b.title=target?'打开关联的'+titles[view]:'索引中没有对应资源';b.onclick=()=>navigate(target);$('related').append(b);}
 }
+function syncColosseumLanguage(){
+  if(active!=='colosseum'||!frame)return;
+  const origin=new URL(frame.src).origin;
+  if(origin!==location.origin)frame.contentWindow?.postMessage(
+    {channel:'gt-library',type:'language',locale:GTI18n.locale},origin);
+}
 function open(){
   const next=readRoute();if(route&&encode(next)===encode(route))return;
   if(active&&route)states[active]={...route};
@@ -46,7 +52,8 @@ function open(){
     ?new URL(new URL('.',location.href).pathname==='/'?'https://crystal203.github.io/gtcolo/':'/gtcolo/index.html',location.href)
     :new URL('apps/'+active+'/index.html',location.href);
   for(const [key,value] of Object.entries(next))if(key!=='view')url.searchParams.set(key,value);
-  frame.src=url.href;frame.onload=()=>{$('status').hidden=true;};
+  if(active==='colosseum')url.searchParams.set('gt-language',GTI18n.locale);
+  frame.src=url.href;frame.onload=()=>{$('status').hidden=true;syncColosseumLanguage();};
   $('workspace').append(frame);
 }
 for(const b of document.querySelectorAll('nav button'))b.onclick=()=>{
@@ -81,7 +88,7 @@ $('search-form').onsubmit=e=>{e.preventDefault();search();};let timer;$('library
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$('results').hidden=true;});document.addEventListener('click',e=>{if(!e.target.closest('#results,#search-form'))$('results').hidden=true;});
 $('manage-aliases').onclick=()=>GTAliases.manage();addEventListener('gt-aliases-change',()=>{if($('library-search').value)search();});
 $('help').onclick=()=>$('help-dialog').showModal();$('close-help').onclick=()=>$('help-dialog').close();
-addEventListener('gt-language-change',()=>{renderContext();renderTitle();if(!$('results').hidden)search();});
+addEventListener('gt-language-change',()=>{syncColosseumLanguage();renderContext();renderTitle();if(!$('results').hidden)search();});
 window.addEventListener('hashchange',open);open();
 GTRegistry.load().then(value=>{
   registry=value;rebuildSearch();entity=resolveSelection(route);renderContext();

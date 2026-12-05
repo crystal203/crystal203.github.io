@@ -1,11 +1,13 @@
 /* Localize presentation while keeping resource IDs and select values canonical. */
 (function (global) {
   'use strict';
-  const base = new URL('./', document.currentScript.src);
-  const storageKey = 'gtlibrary.language';
+  const script = document.currentScript;
+  const base = new URL('./', script.src);
+  const appCatalog = script.dataset.i18nCatalog;
+  const storageKey = script.dataset.i18nStorage || 'gtlibrary.language';
   const eventName = 'gt-language-change';
   const han = /[\u3400-\u9fff]/;
-  const attrs = ['title', 'aria-label', 'placeholder', 'alt', 'label', 'data-label'];
+  const attrs = ['title', 'aria-label', 'placeholder', 'alt', 'label', 'data-label', 'aria-description'];
   const excluded = 'script, style, pre, code, [contenteditable], [data-i18n-ignore]';
   const downloads = new Map();
   const translations = new WeakMap();
@@ -14,7 +16,10 @@
   const preserved = new WeakSet();
   let parentI18n;
   try { if (global.parent !== global) parentI18n = global.parent.GTI18n; } catch {}
-  let locale = normalize(parentI18n?.locale ?? readPreference());
+  const hostLanguage = appCatalog && global.parent !== global
+    ? new URLSearchParams(location.search).get('gt-language') : null;
+  const hostOrigin = hostLanguage && document.referrer ? new URL(document.referrer).origin : null;
+  let locale = normalize(parentI18n?.locale ?? hostLanguage ?? readPreference());
   let names, messages, wiki;
   let patterns = [];
   let revision = 0;
@@ -62,7 +67,10 @@
     for (const {prefix, suffix, re, target} of patterns) {
       if (!value.startsWith(prefix) || !value.endsWith(suffix)) continue;
       const match = re.exec(value);
-      if (match) return target.replace(/\{(\d+)\}/g, (_, i) => english(match[Number(i) + 1] || '', depth + 1));
+      if (match) return target.replace(/\{(\d+)(!)?\}/g, (_, i, raw) => {
+        const argument = match[Number(i) + 1] || '';
+        return raw ? argument : english(argument, depth + 1);
+      });
     }
     const parts = value.split(/(\n|\s*·\s+| \/ | › | — | \| |、)/);
     return parts.length > 1 ? parts.map(part => english(part, depth + 1)).join('') : value;
@@ -165,15 +173,19 @@
     document.documentElement.lang = locale;
     paintTree(document.documentElement);
     const picker = document.getElementById('library-language');
-    if (picker) picker.value = locale;
+    if (picker) {
+      picker.value = locale;
+      if (picker.hasAttribute('data-i18n-standalone')) picker.closest('label').hidden = Boolean(parentI18n || hostLanguage);
+    }
   }
   function sync(value) {
     locale = normalize(value);
     document.documentElement.lang = locale;
     const version = ++revision;
-    const catalog = load('game-names').then(data => { names = data; });
-    const englishUi = locale === 'en' ? load('ui-en').then(data => {
+    const catalog = appCatalog ? null : load('game-names').then(data => { names = data; });
+    const englishUi = locale === 'en' ? (appCatalog ? loadAppCatalog() : load('ui-en')).then(data => {
       messages = data;
+      if (appCatalog) names = data;
       patterns = compilePatterns(data.patterns);
     }) : null;
     const englishWiki = locale === 'en' && /\/apps\/wiki\//.test(location.pathname)
@@ -185,11 +197,30 @@
       global.dispatchEvent(new CustomEvent(eventName, {detail: locale}));
     });
   }
+  function loadAppCatalog() {
+    if (!downloads.has(appCatalog)) {
+      downloads.set(appCatalog, fetch(new URL(appCatalog, document.baseURI)).then(response => {
+        if (!response.ok) throw Error('Locale catalog: HTTP ' + response.status);
+        return response.json();
+      }).catch(error => {
+        downloads.delete(appCatalog);
+        throw error;
+      }));
+    }
+    return downloads.get(appCatalog);
+  }
   function setLocale(value) {
     if (parentI18n) return parentI18n.setLocale(value);
+    if (hostLanguage) return;
     const next = normalize(value);
     try { localStorage.setItem(storageKey, next); } catch {}
     return sync(next);
+  }
+  function setText(element, value) {
+    const node = element.firstChild;
+    const previous = node && translations.get(node)?.get('text');
+    if (node === element.lastChild && previous?.source === value && previous.display === node.data) return;
+    if (element.textContent !== value) element.textContent = value;
   }
   function bindText(node, code, keepOriginal = false) {
     if (!node) return;
@@ -221,7 +252,7 @@
     return row && row[0] === source ? row[1] : source;
   }
 
-  global.GTI18n = {get locale() { return locale; }, load, setLocale, translate, bindText, bindAttribute, name, namesFor, entityCode, resourceCode, story, dialogue};
+  global.GTI18n = {get locale() { return locale; }, load, setLocale, translate, setText, bindText, bindAttribute, name, namesFor, entityCode, resourceCode, story, dialogue};
   const onParentChange = event => { void sync(event.detail); };
   if (parentI18n) {
     global.parent.addEventListener(eventName, onParentChange);
@@ -231,7 +262,13 @@
       global.parent.addEventListener(eventName, onParentChange);
       void sync(parentI18n.locale);
     });
-  } else global.addEventListener('storage', event => {
+  } else if (hostOrigin) {
+    global.addEventListener('message', event => {
+      if (event.source !== global.parent || event.origin !== hostOrigin || event.data?.channel !== 'gt-library' ||
+          event.data?.type !== 'language' || !['en', 'zh-CN'].includes(event.data.locale)) return;
+      void sync(event.data.locale);
+    });
+  } else if (!hostLanguage) global.addEventListener('storage', event => {
     if (event.key === storageKey || event.key === null) void sync(readPreference());
   });
   function start() {

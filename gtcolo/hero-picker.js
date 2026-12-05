@@ -13,6 +13,11 @@ export function heroLabels(hero){
  return [elements[hero.spec.ElementalType],classes[hero.spec.CoopClass],heroAiLabel(hero)];
 }
 
+export function setHeroTitle(element,hero){
+ element.textContent=hero.key==='bridge_driver'?'狂暴列车长V':hero.title;
+ GTI18n.bindText(element.firstChild,'hero:'+hero.key);
+}
+
 export function heroLevelLabel(hero){
  const stars=hero.stages.find(stage=>stage.id===hero.spec.Id).stars;
  return `Lv.${hero.level} · ${hero.spec.Rank>=6?'开花':stars+' 星'}`;
@@ -45,7 +50,7 @@ export function bindHeroPicker(dialog,heroes,drawPortrait,choose){
    button.type='button';button.className='hero-choice';button.dataset.hero=key;
    button.disabled=current||occupied;
    button.innerHTML='<canvas width="80" height="80" aria-hidden="true"></canvas><span></span><small class="hero-choice-tags"></small><small class="hero-choice-status"></small>';
-   button.querySelector('span').textContent=hero.title;
+   setHeroTitle(button.querySelector('span'),hero);
    button.querySelector('.hero-choice-tags').textContent=heroLabels(hero).join(' · ');
    button.querySelector('.hero-choice-status').textContent=current?'当前角色':occupied?'本队已选':heroLevelLabel(hero);
    button.title=hero.ai?.Name??'';

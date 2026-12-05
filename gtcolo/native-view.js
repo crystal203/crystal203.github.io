@@ -414,7 +414,7 @@ export class NativeView {
   const ailment=u.ailment?.until>visualTime?u.ailment:null;
   this.drawAilmentIcon(label,ailment,visualTime,scale);
   const state=label.querySelector('.unit-state'),text=ailment?({down:'击倒',poison:'重伤',aerial:'击飞'}[ailment.kind]):({role:'角色技能',cwp:'专武技能',support:'连锁技能'}[u.action?.kind]??'');
-  if(state.textContent!==text)state.textContent=text;
+  GTI18n.setText(state,text);
  }
  worldAt(event){const r=this.renderer.domElement.getBoundingClientRect(),ray=new THREE.Raycaster();ray.setFromCamera(new THREE.Vector2((event.clientX-r.left)/r.width*2-1,1-(event.clientY-r.top)/r.height*2),this.camera);const p=new THREE.Vector3();return ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0,1,0),0),p)?[p.x,0,-p.z]:null;}
 }

@@ -43,13 +43,21 @@ export function bindTeamPresets(dialog,open,{heroes,catalog,getFormation,apply})
    preview.append(row);
   }
  }
- function select(id=''){
-  const options=presets.map(({id,name,team})=>new Option(`${name} · ${teamPresetLabel(team)}`,id));
+ function updatePresetOptions(id=list.value){
+  const options=presets.map(({id,name,team})=>{
+   const option=new Option(`${name} · ${GTI18n.translate(teamPresetLabel(team))}`,id);
+   option.setAttribute('data-i18n-ignore','');
+   return option;
+  });
   list.replaceChildren(new Option(presets.length?'选择预设':'暂无预设',''),...options);
   list.value=id;
+ }
+ function select(id=''){
+  updatePresetOptions(id);
   name.value=chosen()?.name??'';
   refresh();
  }
+ addEventListener('gt-language-change',()=>{if(dialog.open)updatePresetOptions();});
  function persist(next,id,message){
   writeTeamPresets(next,localStorage);
   presets=next;

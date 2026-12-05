@@ -203,7 +203,7 @@ export class BattleHud {
    prompt.hidden=!display;
    if(!display)continue;
    const label=prompt.querySelector('span'),message=`${display.unit.hero.name} · ${ailmentNames[display.kind]??'全异常'}连锁`;
-   if(label.textContent!==message)label.textContent=message;
+   GTI18n.setText(label,message);
    const canvas=prompt.querySelector('canvas'),stamp=`${display.kind}:${!!chainAtlas?.frames}`;
    if(this.chainPaint.get(canvas)!==stamp){drawChain(canvas,display.kind);this.chainPaint.set(canvas,stamp);}
   }
