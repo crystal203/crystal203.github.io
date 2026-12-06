@@ -19,11 +19,17 @@ const aggroFields={melee:'Melee',tanker:'Tanker',projectile:'Projectile',support
 const preference=(observer,target)=>observer.hero.spec[aggroFields[target.hero.spec.CoopClass]+'AggroModifier']??1;
 const buffClasses={SymbolAttackScale:'TotalAttackScale',SymbolDefenseScale:'DefenseScale'};
 const timedStackClasses=new Set(['StackableTotalAttackScale','StackableDefenseScale','StackableNormalSkillScale',
- 'StackableSuperSkillScale','StackableCriticalMultiplierScale','StackableDefenseDamageScale']);
+ 'StackableSuperSkillScale','StackableCritical','StackableCriticalMultiplierScale','StackableDefenseDamageScale']);
 const damageResistanceClasses=new Set(['DamageResistance','StackableDamageResistance']);
 const damageElementAliases={Basic:'None',Water:'Ice'};
 const actionDamageSources={basic:'Manual',role:'Role',cwp:'Super',support:'Support',myth:'Myth',equipment:'Option'};
 const defaultBattleSeed=20261130;
+// Stage.SetMaximumDeltaTimeByMode applies ConstantsData.ColosseumStage after timeScale.
+const colosseumMaxFrameDelta=.035;
+const followingReplanInterval=Math.fround(.1);
+export function colosseumFrameDelta(wallSeconds,speed=1){
+ return Math.fround(Math.min(wallSeconds*speed,colosseumMaxFrameDelta));
+}
 const facingDirection={left:[-1,0,0],right:[1,0,0],front:[0,0,-1],back:[0,0,1]};
 const supportSearchArea={type:'Cylinder',Radius:7,Height:10};
 export function mixBattleSeed(value){
@@ -55,7 +61,8 @@ const usesStaminaAttackState=u=>u.hero.ai?.Name?.startsWith('PartyMemberProjecti
 const usesContinuousAttackState=u=>usesPersistentAttackState(u)||u.hero.ai?.Name?.startsWith('PartyMemberProjectilePersisten');
 const usesProjectileState=u=>usesPersistentAttackState(u)||usesChargeState(u)||u.hero.ai?.Name?.startsWith('PartyMemberProjectile');
 const usesSupportTriggerState=u=>u.hero.ai?.Name?.startsWith('PartyMemberSupportTrigger:');
-const usesMeleeTriggerState=u=>usesSupportTriggerState(u)||u.hero.ai?.Name?.startsWith('PartyMemberMeleeTrigger:');
+const usesMeleeComboState=u=>u.hero.ai?.Name?.startsWith('PartyMemberMeleeTrigger:');
+const usesMeleeTriggerState=u=>usesSupportTriggerState(u)||usesMeleeComboState(u);
 const canAct=(u,time)=>u.hp>0&&u.stunUntil<=time&&!(u.ailment?.until>time);
 const hasAttackStamina=u=>u.stamina>0&&u.staminaBreakElapsed==null;
 const isDebuff=(spec,level)=>spec.ClassName==='SilenceWeaponSkill'||Object.keys(spec).some(key=>
@@ -79,7 +86,7 @@ export class Colosseum {
  }
  reset(placements,seed,prepared){
   this.setSeed(seed);
-  this.time=0;this.timerElapsed=0;this.pending=[];this.sequence=0;this.state='formation';this.winner=null;this.winnerHpRatio=null;this.supportReadyAt=[.5,.5];this.activeGraphs=new Set();this.riskMap=new BattleRiskMap();
+  this.time=0;this.frameDelta=0;this.timerElapsed=0;this.pending=[];this.sequence=0;this.state='formation';this.winner=null;this.winnerHpRatio=null;this.supportReadyAt=[.5,.5];this.activeGraphs=new Set();this.riskMap=new BattleRiskMap();
   this.fleePool=[];
   const formation=prepared??this.prepareFormation(placements);
   this.units=placements.map((p,i)=>{
@@ -332,11 +339,16 @@ export class Colosseum {
   // Ordinary aggro is read by OnTarget. Keep the current lock during follow
   // and until the timed idle substate entered after an action has finished.
   if(current&&(u.action||u.followPath||this.time<(u.targetSearchAt??0)))return current;
-  const inSupportRange=enemy=>distance(enemy)<=(u.hero.ai.MaxTargetDistance??Infinity);
   const select=(enemy,reason)=>{
-   if(usesSupportTriggerState(u)&&enemy&&!inSupportRange(enemy)){
-    const nearer=closest(candidates);
-    if(nearer&&inSupportRange(nearer))return this.selectTarget(u,nearer,'nearestInRange');
+   if(usesSupportTriggerState(u)&&enemy){
+    const maxDistance=u.hero.ai.MaxTargetDistance??Infinity;
+    // CheckMaxTargetDistance measures the gap between the combat bounds.
+    const inRange=target=>boundsDistance(u.position,target.position)<=maxDistance;
+    if(maxDistance>.2&&!inRange(enemy)){
+     const distanceXZ=target=>Math.hypot(u.position[0]-target.position[0],u.position[2]-target.position[2]);
+     const nearer=candidates.reduce((nearest,target)=>!nearest||distanceXZ(target)<distanceXZ(nearest)?target:nearest,null);
+     if(nearer&&inRange(nearer))return this.selectTarget(u,nearer,'nearestInRange');
+    }
    }
    return this.selectTarget(u,enemy,reason);
   };
@@ -372,6 +384,8 @@ export class Colosseum {
  }
  enterTargetIdle(u){
   if(!usesMeleeTriggerState(u))return;
+  if(!(this.manual&&u.team===0))u.combo=0;
+  this.stopFleeing(u);
   u.followPath=null;
   u.targetSearchAt=this.time+(u.hero.ai.IdleTime??0);
  }
@@ -379,6 +393,7 @@ export class Colosseum {
   const action=u.action;
   if(!action)return;
   u.action=null;
+  action.module.onExit?.();
   if(action.kind==='role'&&u.hero.key==='bridge_driver')u.roleHitWindowEnd=this.time;
   if(u.hp>0)this.enterTargetIdle(u);
   action.cancelled=true;
@@ -546,7 +561,11 @@ export class Colosseum {
   return 1;
  }
  damage(u,t,event,kind){
-  const type=event.damageType||'Melee',downfall=type==='Downfall',dot=type==='DotDamage'||downfall;
+  const type=event.damageType||'Melee';
+  const flags=type.includes(',')?type.split(',').map(flag=>flag.trim()):null;
+  const melee=type==='Melee'||flags?.includes('Melee'),projectile=type==='Projectile'||flags?.includes('Projectile');
+  const passive=event.passive||flags?.includes('Passive');
+  const downfall=type==='Downfall',dot=type==='DotDamage'||downfall;
   const sourceType=event.damageSourceType??actionDamageSources[kind];
   if(!t||t.team===u.team||t.hp<=0||!dot&&!event.continueAfterDeath&&u.hp<=0)return 0;
   const nativeElement=u.hero.spec.ElementalType,nativeOther=t.hero.spec.ElementalType;
@@ -559,10 +578,10 @@ export class Colosseum {
     defenseDamageScale=Math.fround(defenseDamageScale+Math.fround(magnitude(spec,'DefenseScale',level)*stacks));
   }
   pruneEquipmentShield(t,this.time);
-  const field=type==='Melee'?'Melee':'Projectile';
+  const field=melee?'Melee':projectile?'Projectile':null;
   const gear=equipmentDamage(this,u,t);
   let modifier=event.modifier??1;if(!Number.isFinite(modifier))throw Error('原生伤害系数不是有限数');
-  const channelAttack=dot?1:Math.max(0,1+this.buffValue(u,field+'AttackScale','AttackScale'));
+  const channelAttack=dot||!field?1:Math.max(0,1+this.buffValue(u,field+'AttackScale','AttackScale'));
   const defense=this.defense(t,dot?null:field);
   const critResistance=gear.criticalResistance+this.buffValue(t,'CriticalResistance','CriticalResistance');
   const supportCritical=sourceType==='Support'?this.buffValue(u,'SupportCritical','Critical')/100:0;
@@ -571,7 +590,7 @@ export class Colosseum {
   const affinity=1-(this.roster.elementalResistance[other]?.[element]??0)/100;
   const elemental=affinity*(1-this.buffValue(t,'DamageResistance','Resistance',element)/100);
   const skill=event.skipActionScale?1:this.actionDamageScale(u,kind);
-  const hitAilment=t.ailment?.kind,ailmentBonus=hitAilment==='down'&&type==='Melee'||hitAilment==='aerial'&&type==='Projectile'?1.5:1;
+  const hitAilment=t.ailment?.kind,ailmentBonus=hitAilment==='down'&&melee||hitAilment==='aerial'&&projectile?1.5:1;
   const attack=event.useRawAttack?u.stats.attack:u.stats.dps;
   const raw=attack*modifier*this.attackScale(u)*channelAttack*this.passiveModifiers(u,t).attack*elemental*skill*ailmentBonus*gear.attack*(critical?2+criticalScale:1);
   const protection=this.passiveModifiers(t,u).defense*gear.defense;
@@ -598,17 +617,17 @@ export class Colosseum {
    applyRosterBattleLeave(this,t);
    this.emit('death',{unit:t.id});
   }
-  onEquipmentDamage(this,u,t,event);
+  onEquipmentDamage(this,u,t,{equipmentProc:event.equipmentProc,passive});
   if(event.equipmentProc||dot)return amount;
   if(u.hero.key==='legendaryhero'&&amount>0&&this.time-u.lastSpecial>=1){
    u.lastSpecial=this.time;
    this.buff(u,this.option(u,'special').OnHitBuffName,u);
   }
   if(t.hero.key==='firstbishop'&&this.time-t.passiveTime>=this.option(t,'cwp').CoolTime){t.passiveTime=this.time;for(const a of this.team(t).filter(v=>v.hero.spec.ElementalType==='Fire'))this.buff(a,this.option(t,'cwp').BuffName,t);}
-  if(u.hero.key==='villainredhood'&&!event.passive&&this.time-u.passiveTime>=1){
+  if(u.hero.key==='villainredhood'&&!passive&&this.time-u.passiveTime>=1){
    u.passiveTime=this.time;this.buff(u,this.option(u,'special').BuffName,u);
   }
-  if(t.hp>0&&t.hero.key==='succubusnoble'&&!event.passive){
+  if(t.hp>0&&t.hero.key==='succubusnoble'&&!passive){
    const special=this.option(t,'special');
    if(this.time-(t.succubusDefendedAt??-Infinity)>=special.CoolTime){
     t.succubusDefendedAt=this.time;this.buff(u,special.DebuffName,t);
@@ -728,7 +747,18 @@ export class Colosseum {
    ...n.weapons[u.hero.profile.weaponByAppearance[u.hero.spec.Name]].optionIds];
   return {native:n,ownerId:u.id,isLeader:u.leader,ownerElement:u.hero.spec.ElementalType,hpRatio:u.hp/u.maxHp,maxHp:u.maxHp,maxHpById:Object.fromEntries(this.units.map(e=>[e.id,e.maxHp])),buffStacks:Object.fromEntries([...u.buffs.values()].map(b=>[b.name,b.stacks])),targetPosition:relative(target.position,origin),secondaryTargets:ordered.slice(1).map(e=>relative(e.position,origin)),targetIds:ordered.map(e=>e.id),targetElements:ordered.map(e=>e.hero?.spec.ElementalType),targetHpRatios:ordered.map(e=>e.hp/e.maxHp),direction:target.id===null?u.facing:resolveFacing('auto',target.position,origin),stamina:u.stamina,optionIds,allies:this.team(u).filter(e=>e!==u).map(e=>({combatId:e.id,position:relative(e.position,origin),elementalType:e.hero.spec.ElementalType,isLeader:e.leader,hpRatio:e.hp/e.maxHp})),activeBuffs:[...u.buffs.values()].filter(b=>b.expires>this.time).map(b=>b.name),skillLevel:u.hero.weapon.skill.levels.at(-1),attackToDps:1,seed,headless:this.headless,exclusiveWeapon:true,groundPosition};
  }
- perform(u,kind,force=false,target=null){
+ continueTriggerCombo(u,finished){
+  if(finished.kind!=='basic'||!usesMeleeTriggerState(u)||this.manual&&u.team===0||u.reposition||u.followPath)return false;
+  const target=this.get(u.targetId);
+  if(!target||target.hp<=0||!canAct(u,this.time))return false;
+  if(u.leader&&u.weaponMana>=u.weaponManaCost&&!this.hasSilence(u))return false;
+  const style=this.battleStyle(u);
+  const comboLength=(style.ClassBattleActions||style.ManualBattleActions).length;
+  // OnBattleActionEvent can trigger the next combo entry before returning to OnTarget.
+  if(u.combo>=comboLength*(u.hero.ai.MaxComboCycle??1))return false;
+  return this.perform(u,'basic',false,target,true);
+ }
+ perform(u,kind,force=false,target=null,comboContinuation=false){
   const canInterrupt=kind==='support'&&supportCanInterrupt.has(u.action?.kind)||
    (kind==='role'||kind==='cwp')&&u.action?.persistentEnded;
   const interrupted=canInterrupt?u.action:null;
@@ -756,7 +786,7 @@ export class Colosseum {
   if(source.Name==='ManualSummerAndroid')a.ModifierBase=source.ModifierBase*(1+(this.optionById(u,source.MythOptionId)?.ModifierBase??0));
   if(extraRound)Object.assign(a,this.optionById(u,320596),this.option(u,'special'),{Name:source.Name,StaminaPerAction:0});
   const graph=u.resource.native.graphs[a.GraphName];
-  if(!graph&&!force&&!continuing&&!canUseRosterAction(this,u,locked,kind,a))return false;
+  if(!graph&&!force&&!continuing&&!comboContinuation&&!canUseRosterAction(this,u,locked,kind,a))return false;
   target=force&&explicitTarget?explicitTarget:selectRosterActionTarget(this,u,kind,a,locked);
   if(kind==='role'&&u.hero.key==='fireharpy')target=null;
   // Native search without a match appends the current facing without a target.
@@ -780,7 +810,7 @@ export class Colosseum {
    if(!force&&!this.noelRoleAvailable(u,source))return false;
    options.initialVariables={is_holdout:holdout};
   }
-  if(graph&&!force&&!continuing&&!graphActionHittable(graph,u.resource.index,{...options,action:a}))return false;
+  if(graph&&!force&&!continuing&&!comboContinuation&&!graphActionHittable(graph,u.resource.index,{...options,action:a}))return false;
   if(chargeAttack&&!force&&!continuing){
    const {ChargeMinDelay:min,ChargeMaxDelay:max}=u.hero.ai;
    u.chargeLimit=Math.fround(min+(max-min)*this.rng.nextFloat());
@@ -803,8 +833,8 @@ export class Colosseum {
   if(interrupted)this.cancelAction(u,kind);
   const start=this.time,origin=u.position.slice(),end=Math.max(.05,module.actor.end),token=++this.sequence;
   const movingAttack=kind==='basic'&&u.hero.ai?.IsMovingAttack;
-  const release=movingAttack&&module.graphTrace?.events.find(e=>e.type==='SetIsControllingCharacter'&&e.time===0);
-  const controlsMovement=release?.controlsMovement??!module.movementRelease;
+  const movementControl=kind==='basic'&&module.graphTrace?.events.find(e=>e.type==='SetIsControllingCharacter'&&e.time===0);
+  const controlsMovement=movementControl?.controlsMovement??!module.movementRelease;
   u.facing=options.direction;
   const runtimeDash=!!graph&&module.graphTrace.events.some(event=>event.type==='PlayDash');
   const runtimeGraphMove=graph?.nodes.some(node=>/\.(ExecuteLerpMove|ExcuteInstantMove)$/.test(node.$type));
@@ -978,7 +1008,9 @@ export class Colosseum {
   const chargeRange=usesChargeState(u)?chargeActionRange(this,u):undefined;
   const graphRange=graphActionBoundsRange(staminaGraph);
   const firingRange=chargeRange??graphRange;
-  const useBounds=chargeRange==null&&(!projectile||graphRange!=null);
+  // The persistent projectile AI evaluates its moving attack's near and far
+  // thresholds with GetDistanceBetween on the two combat bounds.
+  const useBounds=chargeRange==null&&(!projectile||graphRange!=null||this.isPersistentAttack(u));
   const distanceToTarget=useBounds?position=>boundsDistance(position,target.position):position=>dist(position,target.position);
   const distance=distanceToTarget(u.position);
   const range=firingRange??aiRange;
@@ -988,9 +1020,10 @@ export class Colosseum {
   const direction=normalize(relative(target.position,from));
   const approach=from.map((value,axis)=>value+direction[axis]*Math.max(0,distance-range));
   const prior=u.followPath;
-  // The native following state requests a tile route even across open floor.
-  if(!prior||prior.target!==target.id||prior.range!==range||this.time>prior.retryAt+1e-8){
-   u.followPath={target:target.id,range,retryAt:this.time+.1,
+  // AIFollowingSubState accumulates frame deltas as floats and resets in Replan.
+  if(prior)prior.elapsed=Math.fround(prior.elapsed+dt);
+  if(!prior||prior.target!==target.id||prior.range!==range||prior.elapsed>followingReplanInterval){
+   u.followPath={target:target.id,range,elapsed:0,
     points:findApproachPath(u,target,range,this.bounds,position=>this.riskMap.riskAt(u.team,position),projectile?canAim:undefined,distanceToTarget)};
    // The update returns after requesting a new path. Its next update sends movement.
    u.moving=false;
@@ -1021,7 +1054,7 @@ export class Colosseum {
    if(blocker.id!==u.targetId&&!this.attackBeforeChangingBlockedTarget(u,target)){
     // A successful IsMoveBlockTarget immediately enters normal follow for the new target.
     this.selectTarget(u,blocker,'movementBlocked');
-    u.followPath={target:blocker.id,range:null,retryAt:this.time,points:[]};
+    u.followPath={target:blocker.id,range:null,elapsed:0,points:[]};
    }
   }
   u.moving=dist(from,u.position)>1e-5;
@@ -1144,60 +1177,83 @@ export class Colosseum {
   if(!u.fleePhase)return;
   if(!u.fleePhase.backMove)this.fleePool.push(u.fleePhase);
   u.fleePhase=null;
-  u.fleeUntil=0;
+
  }
- fleeCloseTarget(u,target,dt,scale=1){
-  const ai=u.hero.ai;
-  if(!this.isPersistentAttack(u))return false;
-  const from=u.position;
-  if(!(u.fleeUntil>this.time)){
-   if(u.followPath||boundsDistance(from,target.position)>=(ai.MinTargetDistance??0))return false;
-   const floors=this.bounds.floorHeights;
-   const heightAt=([x,,z])=>floors.get(`${gridCoordinate(x)},${gridCoordinate(z)}`)??0;
-   const backMove=!!floors&&heightAt(from)!==heightAt(target.position);
-   const duration=backMove ? .2 : ai.FleeingDuration??0;
-   if(!duration)return false;
-   // Late update transitions out of idle. The new substate first moves on the following update.
-   u.fleeUntil=this.time+duration+1e-8;
-   if(backMove){
-    // AIBackMoveSubState samples one angle around the facing saved on entry.
-    const angle=(.5+this.rng.nextFloat())*Math.PI;
-    const [x,,z]=facingDirection[u.facing];
-    const cosine=Math.cos(angle),sine=Math.sin(angle);
-    u.fleePhase={backMove,direction:[x*cosine+z*sine,0,z*cosine-x*sine]};
-   }else{
-    // AIFleeingSubStateNew reuses its direction and redirection timer through the state pool.
-    u.fleePhase=this.fleePool.pop()??{elapsed:0,direction:null};
-   }
-   this.emit('evade',{unit:u.id,target:target.id,duration});
-   return true;
+ canEnterFleeingState(u){
+  return this.isPersistentAttack(u)||usesMeleeTriggerState(u)&&u.action?.kind==='basic';
+ }
+ fleeCloseTarget(u,target){
+  if(!this.canEnterFleeingState(u))return false;
+  if(u.fleePhase)return true;
+  const ai=u.hero.ai,from=u.position;
+  if(u.followPath||boundsDistance(from,target.position)>=(ai.MinTargetDistance??0))return false;
+  const floors=this.bounds.floorHeights;
+  const heightAt=([x,,z])=>floors.get(`${gridCoordinate(x)},${gridCoordinate(z)}`)??0;
+  const backMove=!!floors&&heightAt(from)!==heightAt(target.position);
+  if(backMove&&usesMeleeTriggerState(u))return false;
+  const duration=backMove ? .2 : ai.FleeingDuration??0;
+  if(!duration)return false;
+  // Late update transitions out of idle. The new substate first moves on the following update.
+  if(backMove){
+   // AIBackMoveSubState samples one angle around the facing saved on entry.
+   const angle=(.5+this.rng.nextFloat())*Math.PI;
+   const [x,,z]=facingDirection[u.facing];
+   const cosine=Math.cos(angle),sine=Math.sin(angle);
+   u.fleePhase={backMove,direction:[x*cosine+z*sine,0,z*cosine-x*sine]};
+  }else{
+   // AIFleeingSubStateNew reuses its direction and redirection timer through the state pool.
+   u.fleePhase=this.fleePool.pop()??{elapsed:0,direction:null};
   }
-  const phase=u.fleePhase;
-  if(!phase.backMove&&phase.elapsed>1.5){
-   phase.direction=selectFleeDirection(u,target,this.moveSpeed(u,'IsDashFleeing')*1.5+.1,this.units,this.bounds);
-   phase.elapsed=0;
-  }
-  if(!phase.direction||!phase.direction[0]&&!phase.direction[2]){u.moving=false;return true;}
-  const step=this.moveSpeed(u,phase.backMove?null:'IsDashFleeing',scale)*dt;
-  const goal=from.map((value,axis)=>value+phase.direction[axis]*step);
-  this.setUnitPosition(u,moveCharacter(u,goal,this.units,this.bounds));
-  u.moving=dist(from,u.position)>1e-5;
-  if(u.moving&&!u.action&&!phase.backMove)u.facing=resolveFacing('auto',goal,from);
+  u.fleePhase.duration=Math.fround(duration);
+  u.fleePhase.activeElapsed=0;
+  this.emit('evade',{unit:u.id,target:target.id,duration});
   return true;
  }
+ updateFleeing(u,dt){
+  const phase=u.fleePhase;
+  if(!phase)return;
+  const target=this.get(u.targetId);
+  if(!target||target.hp<=0||!canAct(u,this.time)||!this.canEnterFleeingState(u)){
+   this.stopFleeing(u);
+   return;
+  }
+  const delta=Math.fround(dt);
+  phase.activeElapsed=Math.fround(phase.activeElapsed+delta);
+  if(!phase.backMove)phase.elapsed=Math.fround(phase.elapsed+delta);
+  if(!u.action?.controlsMovement){
+   const action=u.action;
+   const scale=action?.module.movementScale?.(this.time-action.start)??action?.source.SpeedScale??1;
+   const speed=this.moveSpeed(u,phase.backMove?null:'IsDashFleeing',scale);
+   if(!phase.backMove&&phase.elapsed>1.5){
+    phase.direction=selectFleeDirection(u,target,speed*1.5+.1,this.units,this.bounds);
+    phase.elapsed=0;
+   }
+   if(phase.direction&&(phase.direction[0]||phase.direction[2])){
+    const from=u.position;
+    const step=speed*dt;
+    const goal=from.map((value,axis)=>value+phase.direction[axis]*step);
+    this.setUnitPosition(u,moveCharacter(u,goal,this.units,this.bounds));
+    u.moving=dist(from,u.position)>1e-5;
+    if(u.moving&&!u.action&&!phase.backMove)u.facing=resolveFacing('auto',goal,from);
+    if(u.action){
+     u.action.motion[0]+=u.position[0]-from[0];
+     u.action.motion[2]+=u.position[2]-from[2];
+    }
+   }
+  }
+  // MonsterAISubState invokes its last OnUpdateFrame before notifying the parent.
+  if(phase.activeElapsed>=phase.duration)this.stopFleeing(u);
+ }
  tick(dt){
-  if(this.state!=='running')return;this.time+=dt;
+  if(this.state!=='running')return;
+  this.frameDelta=dt;
+  this.time+=dt;
   for(const u of this.units){
    for(const buff of u.buffs.values()){
     const queue=buff.stackExpirations;
     if(!queue||!(queue[0]<this.time))continue;
     while(queue[0]<this.time)queue.shift();
     buff.stacks=Math.min(buff.spec.StackCap||1,queue.length);
-   }
-   if(u.fleePhase){
-    if(u.fleeUntil<=this.time||!canAct(u,this.time)||!this.isPersistentAttack(u))this.stopFleeing(u);
-    // OnUpdateFrame advances the direction timer before checking CanControlCharacter.
-    else if(!u.fleePhase.backMove)u.fleePhase.elapsed=Math.fround(u.fleePhase.elapsed+dt);
    }
    const action=u.action;
    if(u.hp>0&&action?.module.sampleAim&&this.time-dt<action.start+action.module.aimUntil)action.module.sampleAim();
@@ -1230,6 +1286,7 @@ export class Colosseum {
    this.updateStamina(u,dt);
    if(usesChargeState(u))this.updateChargeAttack(u,dt);
    u.moving=false;
+   this.updateFleeing(u,dt);
    if(u.action){
     const a=u.action,elapsed=this.time-a.start,path=a.runtimeDash||a.runtimeGraphMove?null:a.module.actor.graphPath;
     // Lua routines can construct or reorient the dash at their own action frame.
@@ -1254,18 +1311,22 @@ export class Colosseum {
     }
     if(this.time+1e-9<a.end){
      const target=this.get(u.targetId)??this.get(a.targetId);
-     if(a.kind==='basic'&&u.hero.ai?.IsMovingAttack&&!a.controlsMovement&&target?.hp>0&&this.time>=u.stunUntil&&!(this.manual&&u.team===0)){
+     if(a.kind==='basic'&&target?.hp>0&&canAct(u,this.time)&&!(this.manual&&u.team===0)){
       const scale=a.source.SpeedScale??1;
-      if(!this.reposition(u,dt,scale)&&!this.fleeCloseTarget(u,target,dt,scale))this.moveForRange(u,target,dt,scale);
+      if(usesMeleeTriggerState(u))this.fleeCloseTarget(u,target);
+      else if(u.hero.ai?.IsMovingAttack&&!a.controlsMovement&&
+              !this.reposition(u,dt,scale)&&!this.fleeCloseTarget(u,target))this.moveForRange(u,target,dt,scale);
      }
      a.motion=[u.position[0]-base[0],0,u.position[2]-base[2]];
      continue;
     }
     u.action=null;
+    a.module.onExit?.();
     if(a.kind==='role'&&u.hero.key==='bridge_driver')u.roleHitWindowEnd=this.time;
+    if(this.continueTriggerCombo(u,a))continue;
     const persistentShot=a.kind==='basic'&&this.isPersistentAttack(u);
     if(!persistentShot)u.refreshTarget=true;
-   this.enterTargetIdle(u);
+    this.enterTargetIdle(u);
     u.readyAt=this.time+(persistentShot?0:u.hero.ai?.WaitingAttackTime||0);
    }
   }
@@ -1305,7 +1366,7 @@ export class Colosseum {
    if(repositioning&&!persistent)continue;
    const target=this.target(u);if(!target)continue;
    if(this.time<u.readyAt){
-    if(!repositioning&&u.hero.ai?.IsMovingAttack&&!this.fleeCloseTarget(u,target,dt))this.moveForRange(u,target,dt);
+    if(!repositioning&&u.hero.ai?.IsMovingAttack&&!this.fleeCloseTarget(u,target))this.moveForRange(u,target,dt);
     continue;
    }
    if(u.hero.key==='gnomedoctor'&&this.time>=u.cooldowns.role&&this.noelRoleAvailable(u,this.roleAction(u))){this.perform(u,'role',false,target);continue;}
@@ -1316,17 +1377,19 @@ export class Colosseum {
    if(attackWhileFollowing&&this.perform(u,'basic',false,target))continue;
    // Native melee and support trigger states test regular actions during normal follow.
    const basic=this.actionBy(u,'basic');
-   const regularAttackWhileFollowing=usesMeleeTriggerState(u)&&!basic?.GraphName;
+   const regularAttackWhileFollowing=usesMeleeTriggerState(u)&&!!basic;
    if(regularAttackWhileFollowing){
     const projectile=normalUsesProjectile(basic);
     const blockers=projectile||u.hero.ai.IsPenetrating?[]:this.enemies(u).filter(enemy=>enemy!==target);
-    if((projectile||boundsDistance(u.position,target.position)<=.01||hasClearMovement(u,u.position,target.position,blockers,this.bounds))&&this.perform(u,'basic',false,target)){
+    const clear=projectile||boundsDistance(u.position,target.position)<=.01||
+     hasClearMovement(u,u.position,target.position,blockers,this.bounds);
+    if(clear&&this.perform(u,'basic',false,target)){
      u.followPath=null;
      continue;
     }
    }
    // Native GraphStaminaBattleAction is updated independently of the AI movement substate.
-   const moving=repositioning||this.fleeCloseTarget(u,target,dt)||this.moveForRange(u,target,dt);
+   const moving=repositioning||this.fleeCloseTarget(u,target)||this.moveForRange(u,target,dt);
    if(attackWhileFollowing||regularAttackWhileFollowing||persistent&&usesChargeState(u)||moving&&!persistent)continue;
    this.perform(u,'basic',false,this.get(u.targetId)??target);
   }

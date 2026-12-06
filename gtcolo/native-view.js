@@ -370,7 +370,7 @@ export class NativeView {
     else a.root.position.set(a.origin[0]+motion[0],0,-(a.origin[2]+motion[2]));
     p.module=module;
     const actor=module.actor;
-    if(u.moving&&kind==='basic'&&!controlsMovement&&u.hero.ai?.IsMovingAttack&&actor.graphPath&&
+    if(u.moving&&kind==='basic'&&!controlsMovement&&actor.graphPath&&
        !actor.clips.some(clip=>clip.track==='Base'&&t>=clip.start&&t<(clip.end??actor.end))){
      const walk={name:a.walk,start:-start,track:'Base',loop:true,speed:1};
      p.module={...module,actor:{...actor,clips:[...actor.clips,walk]}};

@@ -1,18 +1,18 @@
-import {addResult,maxTrials,newResult,normalizeTolerances,packCombatResources} from './batch-simulation.js';
+import {addResult,maxTrials,newResult,normalizeFrameTiming,normalizeTolerances,packCombatResources} from './batch-simulation.js';
 
 export function recommendedWorkers(count,logicalCores=navigator.hardwareConcurrency||2){
  return Math.min(8,Math.max(1,logicalCores-1),Math.ceil(count/6));
 }
 
-export function runBatch({count,snapshot,roster,options,equipmentCatalog,resources,tolerances,
+export function runBatch({count,snapshot,roster,options,equipmentCatalog,resources,tolerances,frameTiming,
  workers=recommendedWorkers(count),seed=crypto.getRandomValues(new Uint32Array(1))[0],onUpdate}){
  if(!Number.isInteger(count)||count<1||count>maxTrials)throw new RangeError('请输入有效的模拟次数。');
  if(!Number.isInteger(workers)||workers<1)throw new RangeError('并行 Worker 数量无效。');
  workers=Math.min(count,workers);
  const started=performance.now(),startedAt=new Date().toISOString(),result=newResult(),pool=[];
  const frozenSnapshot=structuredClone(snapshot);
- const ranges=normalizeTolerances(tolerances);
- const init={type:'init',roster,options,equipmentCatalog,resources:packCombatResources(resources,frozenSnapshot.placements),snapshot:frozenSnapshot,tolerances:ranges};
+ const ranges=normalizeTolerances(tolerances),timing=normalizeFrameTiming(frameTiming);
+ const init={type:'init',roster,options,equipmentCatalog,resources:packCombatResources(resources,frozenSnapshot.placements),snapshot:frozenSnapshot,tolerances:ranges,frameTiming:timing};
  const chunkSize=Math.max(1,Math.min(24,Math.ceil(count/(workers*8))));
  let assigned=0,readyWorkers=0,setupSeconds=null,settled=false,resolve;
  const done=new Promise(finish=>{resolve=finish;});
@@ -20,6 +20,7 @@ export function runBatch({count,snapshot,roster,options,equipmentCatalog,resourc
   const wallSeconds=(performance.now()-started)/1000;
   const {binWidthPercent,counts}=result.winnerHpHistogram;
   return {version:1,status,startedAt,seed,requested:count,workers,...result,wins:result.wins.slice(),
+   frameTiming:{...timing},
    ...(ranges&&{tolerances:structuredClone(ranges)}),
    winnerHpHistogram:{binWidthPercent,counts:counts.map(row=>row.slice())},
    winRates:result.wins.map(wins=>result.completed?wins/result.completed:null),

@@ -304,8 +304,8 @@ export function selectFleeDirection(unit,target,probe,units,bounds){
  for(const direction of fleeDirections){
   const mx=direction[0]*lookahead,mz=direction[2]*lookahead;
   const hit=firstMovementContact(unit,[mx,0,mz],units,bounds);
-  // The field probe extends beyond the required distance and scores the first blocker.
-  const clear=hit?hit.time*lookahead:lookahead;
+  // The field query reports squared distance on a hit and the probe length on a miss.
+  const clear=hit?(hit.time*lookahead)**2:lookahead;
   if(clear<probe)continue;
   const toward=(dx*direction[0]+dz*direction[2])/length;
   // GetBestFleeDirection scores the collision-shortened ray and its angle from the target.

@@ -158,7 +158,7 @@ export function consumeEquipmentShield(unit, amount) {
  }
 }
 
-export function onEquipmentDamage(game, owner, target, {equipmentProc=false}={}) {
+export function onEquipmentDamage(game, owner, target, {equipmentProc=false,passive=false}={}) {
  const time=game.time;
  if(target.hp>0)for(const {spec,level} of target.stats.equipmentEffects??[]) {
   if(spec.Class!=='MerchConditionShield'||target.hp/target.maxHp>spec.TargetHpRate)continue;
@@ -187,7 +187,7 @@ export function onEquipmentDamage(game, owner, target, {equipmentProc=false}={})
     }
    }
   }
-  if(equipmentProc||spec.Class!=='MerchOnHit'&&spec.ScriptName!=='OnHitHealMerch')continue;
+  if(equipmentProc||passive||spec.Class!=='MerchOnHit'&&spec.ScriptName!=='OnHitHealMerch')continue;
   const heal=spec.ScriptName==='OnHitHealMerch';
   const recovery=owner.stats.recovery*(1+game.buffValue(owner,'RecoveryScale','RecoveryScale'));
   if(heal&&recovery<=0||!heal&&target.hp<=0)continue;

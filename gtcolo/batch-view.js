@@ -1,5 +1,5 @@
 import {runBatch} from './batch-runner.js';
-import {maxTrials,normalizeTolerances,toleranceFields} from './batch-simulation.js';
+import {defaultFrameTiming,maxTrials,normalizeTolerances,toleranceFields} from './batch-simulation.js';
 
 const historyKey='gtcolo.batch.history.v1';
 const number=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
@@ -90,6 +90,10 @@ export function bindBatchDialog(dialog,opener,getInput){
  const section=find('[data-results]'),status=find('[data-status]'),bar=find('progress'),historyBody=find('tbody');
  const enableTolerances=find('[name=useTolerances]'),toleranceInputs=find('#batch-tolerances'),toleranceSummary=find('[data-tolerance-summary]');
  const toleranceError=find('[data-tolerance-error]');
+ const frameSettings=find('#batch-frame-timing'),speed=form.elements.speed;
+ const timingFields=['fps','speed','jitterMs','jitterChancePct'];
+ const frameSummary=find('[data-frame-summary]'),frameValue=frameSummary.querySelector('output');
+ for(const key of timingFields)form.elements[key].value=defaultFrameTiming[key];
  const hpChart=find('[data-hp-chart]'),hpBins=find('[data-hp-bins]'),hpMax=find('[data-hp-max]'),hpMid=find('[data-hp-mid]');
  const hpGroups=[];
  const fields=new Map([...dialog.querySelectorAll('[data-field]')].map(node=>[node.dataset.field,node]));
@@ -141,6 +145,12 @@ export function bindBatchDialog(dialog,opener,getInput){
   const label=result.error?`模拟中断 · ${result.error}`:statusLabels[result.status];
   GTI18n.setText(status,label);
   bar.max=result.requested;bar.value=result.completed;
+  frameSummary.hidden=!result.frameTiming;
+  if(result.frameTiming){
+   const {fps,speed=defaultFrameTiming.speed,jitterMs,jitterChancePct}=result.frameTiming;
+   const baseline=`${fps} FPS · ${speed}×`;
+   frameValue.value=jitterMs&&jitterChancePct?`${baseline} · ±${number.format(jitterMs)} ms · ${number.format(jitterChancePct)}%`:baseline;
+  }
   toleranceSummary.hidden=!result.tolerances;
   if(result.tolerances){
    const summary=Object.entries(result.tolerances).map(([key,[min,max]])=>
@@ -189,13 +199,14 @@ export function bindBatchDialog(dialog,opener,getInput){
    return;
   }
   toleranceError.hidden=true;
-  launch.disabled=count.disabled=true;download.disabled=true;
+  launch.disabled=count.disabled=speed.disabled=frameSettings.disabled=true;download.disabled=true;
   section.hidden=false;status.textContent='读取原生对局动作…';
   updateToleranceInputs(true);
   try{
    const input=await getInput();
    if(!input){status.textContent='阵容准备中，请稍后重试。';return;}
-   active=runBatch({...input,count:count.valueAsNumber,tolerances,onUpdate:render});
+   const frameTiming=Object.fromEntries(timingFields.map(key=>[key,Number(form.elements[key].value)]));
+   active=runBatch({...input,count:count.valueAsNumber,tolerances,frameTiming,onUpdate:render});
    stop.disabled=false;
    latest=await active.done;
    render(latest);
@@ -207,7 +218,7 @@ export function bindBatchDialog(dialog,opener,getInput){
   }catch(error){
    section.hidden=false;status.textContent=`模拟中断 · ${error.message}`;
   }finally{
-   active=null;launch.disabled=count.disabled=false;stop.disabled=true;
+   active=null;launch.disabled=count.disabled=speed.disabled=frameSettings.disabled=false;stop.disabled=true;
    updateToleranceInputs(false);
   }
  };

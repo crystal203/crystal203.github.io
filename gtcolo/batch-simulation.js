@@ -1,5 +1,6 @@
-import {Colosseum,mixBattleSeed} from './combat.js';
+import {Colosseum,colosseumFrameDelta,mixBattleSeed} from './combat.js';
 import {scriptActionModules} from '/gtlibrary/gtfx/script-actions.js';
+import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
 
 export const maxTrials=0x100000000;
 export const trialSeed=(batchSeed,index)=>mixBattleSeed((batchSeed+index)>>>0);
@@ -39,6 +40,38 @@ export function sampleTolerances(ranges,seed){
   sampled[key]=min+(max-min)*fraction;
  }
  return sampled;
+}
+
+// MuMu set the display target to 60 FPS. The recordings sample at 30 FPS,
+// which cannot measure the engine's frame jitter distribution.
+export const defaultFrameTiming=Object.freeze({fps:60,speed:1,jitterMs:1,jitterChancePct:0});
+const frameTimingSalt=0xbe35a7bd;
+
+export function normalizeFrameTiming(settings=defaultFrameTiming){
+ const {fps,speed=defaultFrameTiming.speed,jitterMs,jitterChancePct=defaultFrameTiming.jitterChancePct}=settings;
+ if((speed!==1&&speed!==2)||!Number.isInteger(fps)||fps<20||fps>240||!Number.isFinite(jitterMs)||jitterMs<0||jitterMs>4||
+    !Number.isFinite(jitterChancePct)||jitterChancePct<0||jitterChancePct>100)
+  throw new RangeError('战斗速度须为 1 倍或 2 倍，帧率须为 20–240 FPS 的整数，抖动上限须为 0–4 ms，触发概率须为 0–100%。');
+ return {fps,speed,jitterMs,jitterChancePct};
+}
+
+function frameClock(seed,{fps,speed,jitterMs,jitterChancePct}){
+ const interval=1/fps;
+ if(!jitterMs||!jitterChancePct){
+  const fixed=colosseumFrameDelta(interval,speed);
+  return ()=>fixed;
+ }
+ const rng=new UnityRand(mixBattleSeed(seed^frameTimingSalt));
+ const jitter=jitterMs/1000,chance=jitterChancePct/100;
+ let previousOffset=0;
+ return ()=>{
+  // Perturb each frame timestamp around its nominal position so the clock does not drift.
+  const roll=rng.nextFloat();
+  const offset=roll<=chance?(roll/chance-.5)*jitter:0;
+  const elapsed=interval+offset-previousOffset;
+  previousOffset=offset;
+  return colosseumFrameDelta(elapsed,speed);
+ };
 }
 
 const hpBinCount=10;
@@ -86,19 +119,20 @@ function headlessResource(hero,{native,index}){
  return {native,index,combatModule};
 }
 
-export function createBatchBattle({roster,options,equipmentCatalog,resources,snapshot,tolerances}){
+export function createBatchBattle({roster,options,equipmentCatalog,resources,snapshot,tolerances,frameTiming}){
  const combatResources=new Map(resources.map(([key,resource])=>[key,headlessResource(roster.heroes.find(h=>h.key===key),resource)]));
  const {placements,accountBonuses,bounds}=snapshot;
  const game=new Colosseum(roster,combatResources,options,{equipmentCatalog,accountBonuses,headless:true});
  game.bounds=bounds;
  const formation=game.prepareFormation(placements);
- const ranges=normalizeTolerances(tolerances);
+ const ranges=normalizeTolerances(tolerances),timing=normalizeFrameTiming(frameTiming);
  return {game,run(seed,result){
   game.reset(placements,seed,formation);
   if(ranges)game.applyBattleTolerances(sampleTolerances(ranges,game.seed));
   game.start();
+  const nextFrame=frameClock(game.seed,timing);
   let steps=0;
-  while(game.state==='running'){game.tick(1/60);steps++;}
+  while(game.state==='running'){game.tick(nextFrame());steps++;}
   if(result){
    result.completed++;
    if(game.winner===0||game.winner===1){

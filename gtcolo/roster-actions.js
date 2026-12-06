@@ -67,6 +67,16 @@ export function selectRosterActionTarget(game,u,kind,action,locked){
   const enemies=game.enemies(u).filter(enemy=>boundsDistance(u.position,enemy.position)<=7);
   return enemies.find(enemy=>enemy.leader)??enemies.sort((a,b)=>distance(u.position,b.position)-distance(u.position,a.position))[0];
  }
+ if(kind==='cwp'&&key==='dokkaebi'&&!(game.manual&&u.team===0)){
+  // ManualDokkaebi uses LuaPersistentBaseAction with no ComboTarget.
+  // The active normal's melee fallback uses the AI lock. Otherwise the Lua
+  // helper uses Field.GetFieldObjectsInCylinder and its ordered candidates.
+  if(u.action?.kind==='basic')return locked;
+  const origin=center(u.position),area={type:'Cylinder',Radius:action.SearchRange,Height:characterSize[1]};
+  return game.enemies(u).filter(enemy=>overlapsGraphArea(enemy.position,origin,area))
+   .sort((left,right)=>pointToCharacterXZ(origin,left.position)-pointToCharacterXZ(origin,right.position)||
+    Math.hypot(...add(left.position,u.position,-1))-Math.hypot(...add(right.position,u.position,-1)))[0];
+ }
  const combo=kind==='cwp'&&comboWeaponUsers.has(key)||kind==='role'&&key==='legendaryhero';
  const closest=kind==='cwp'&&['idolcaptain','villainredhood'].includes(key)&&action.SearchType==='Closest';
  if(!combo&&!closest)return locked;
@@ -147,12 +157,21 @@ function launch(game,u,spec,start,direction,onHit,onEnd,settings={}){
  const hits=new Set(settings.ignores??(settings.ignore==null?[]:[settings.ignore]));
  const targets=game.units.filter(target=>target.team!==u.team);
  let state={position:start,direction,speed:settings.speed??spec.Speed??0};
- const collide=(from,to,heading)=>sweepProjectile(from,to,targets,
-  game.bounds.walls,spec,heading,hits,(enemy,point)=>enemy?(onHit?.(enemy,point)??true):!!settings.stopAtWall);
- const end=hit=>onEnd?.(hit.point,hit.target?'target':'wall');
+ const collide=(from,to,heading)=>{
+  const hit=sweepProjectile(from,to,targets,game.bounds.walls,spec,heading,hits,
+   (enemy,point)=>enemy?(onHit?.(enemy,point)??true):!!settings.stopAtWall);
+  if(hit?.target&&settings.impactAtFront){
+   // Projectile.HitInfo.position lies half a projectile width beyond its
+   // center at the moment of contact. The Lua field uses this point.
+   const width=spec.HitBoxWidth*(spec.P2w??1);
+   hit.point=add(hit.point,normalize(add(to,from,-1)),width/2);
+  }
+  return hit;
+ };
+ const end=(hit,atLaunch=false)=>onEnd?.(hit.point,hit.target?'target':'wall',atLaunch);
  if(settings.calculateInner){
   const hit=collide(center(u.position),start,direction);
-  if(hit){end(hit);return;}
+  if(hit){end(hit,true);return;}
  }
  function advance(t0,t){
   if(game.state!=='running'||u.hp<=0)return;
@@ -345,14 +364,15 @@ function dokkaebi({game,u,kind,a,target,module,forward,liveAim,options,special,a
    const delta=add(destination,start,-1),length=Math.hypot(...delta);
    const trajectory=length?delta.map(value=>value/length):direction;
    const count=a.HitTiming.length;
-   shot(name,start,trajectory,null,(point,reason)=>{
+   shot(name,start,trajectory,null,(point,reason,atLaunch)=>{
     if(reason==='wall')return;
-    // The Lua field machine is separate from the cast and survives ordinary Cancel.
+    // A muzzle hit activates the field before the Lua action advances it in the same frame.
     const fieldPosition=ground(game,point);
-    a.HitTiming.forEach((time,index)=>delayedArea(time,()=>area(fieldPosition,
-     {type:'Cylinder',Radius:a.MinRadius+(a.MaxRadius-a.MinRadius)*index/count,Height:characterSize[1],IsCenterToBottom:true},
+    const initialElapsed=atLaunch?game.frameDelta:0;
+    a.HitTiming.forEach((time,index)=>delayedArea(Math.max(0,time-initialElapsed),()=>area(fieldPosition,
+     {type:'Cylinder',Radius:a.MinRadius+(a.MaxRadius-a.MinRadius)*index/count,Height:characterSize[1],IsCenterToBottom:true,fieldOrder:'cylinder'},
      enemy=>dmg(enemy,skill/count,{ailment,ailmentRatio:1/count,stun:.4,stunFactor:stunFactors.NormalEnhanced,continueAfterDeath:true}))));
-   },{flightTime:length/spec.Speed,calculateInner:true});
+   },{flightTime:length/spec.Speed,calculateInner:true,impactAtFront:true});
   });
  }
 }
@@ -415,8 +435,14 @@ function invaderknight({game,u,kind,a,target,module,forward,liveAim,options,weap
  }
 }
 
-function idolcaptain({game,u,kind,a,target,seed,forward,liveAim,special,weapon,at,dmg,area,shot,connect,skill,ailment,delayedArea}){
+function idolcaptain({game,u,kind,a,target,module,seed,forward,liveAim,special,weapon,at,dmg,area,shot,connect,skill,ailment,delayedArea}){
  if(kind==='basic'){
+  // ManualSoundWave releases AI movement and supplies a decaying speed
+  // multiplier within the native 30 Hz DashFrame window.
+  module.movementRelease=true;
+  const [dashStart,dashEnd]=a.DashFrame.map(frame=>frame/30);
+  module.movementScale=elapsed=>elapsed>=dashStart&&elapsed<dashEnd?
+   2.2*(dashEnd-elapsed)/(dashEnd-dashStart):0;
   at(0,()=>{
    const allies=game.team(u);
    const enhanced=a.Name===game.optionById(u,320315).EnhanceActionName;
@@ -430,9 +456,13 @@ function idolcaptain({game,u,kind,a,target,seed,forward,liveAim,special,weapon,a
    for(const ally of allies)game.buff(ally,ally.leader?weapon.LeaderBuffName:weapon.BuffName,u);
   });
   const hit=new Set();
+  const forwardSpread=u.evaForwardSpread??false;
+  // ManualSoundWave uses its synchronized flag to alternate the sweep on exit.
+  if(a.Angle.length>1)module.onExit=()=>{u.evaForwardSpread=!forwardSpread;};
   const rng=new UnityRand(seed),available=a.MythProjName.slice(),fps=u.resource.native.frameRate??30;
   for(const [index,frame] of a.ShootFrame.entries()){
-   const pick=rng.nextUint()%available.length,projectile=available.splice(pick,1)[0],angle=a.Angle.at(-1-index)??0;
+   const pick=rng.nextUint()%available.length,projectile=available.splice(pick,1)[0];
+   const angle=a.Angle.at(forwardSpread?index:-1-index)??0;
    at(frame/fps,()=>{
     const direction=rotate(liveAim(),angle),start=add(center(u.position),direction,.5);
     const spec=u.resource.native.projectiles[projectile];

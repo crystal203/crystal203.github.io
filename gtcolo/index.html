@@ -20,7 +20,17 @@
   <div class="batch-heading"><h2 id="batch-title">蒙特卡洛模拟</h2><button type="button" data-close>关闭</button></div>
   <form class="batch-form">
    <label for="batch-count">模拟局数</label><input id="batch-count" name="count" type="number" min="1" step="1" value="100" required>
+   <label class="batch-speed-choice" for="batch-speed"><span>模拟战斗速度</span><select id="batch-speed" name="speed"><option value="1">1 倍速</option><option value="2">2 倍速</option></select></label>
    <button type="submit" class="primary">开始模拟</button><button type="button" data-stop disabled>停止</button>
+   <fieldset id="batch-frame-timing" class="batch-tolerances">
+    <legend>模拟帧时序</legend>
+    <div class="batch-frame-inputs">
+     <label for="batch-fps">基准帧率（FPS）</label><input id="batch-fps" name="fps" type="number" min="20" max="240" step="1" required>
+     <label for="batch-jitter">帧间隔抖动上限（ms）</label><input id="batch-jitter" name="jitterMs" type="number" min="0" max="4" step="0.1" required>
+     <label for="batch-jitter-chance">抖动触发概率（%）</label><input id="batch-jitter-chance" name="jitterChancePct" type="number" min="0" max="100" step="0.1" required>
+    </div>
+    <p class="batch-tolerance-help">MuMu 实战的显示目标为 60 FPS。默认使用固定帧间隔，可另设设备帧间隔抖动。暴击独立抽取。</p>
+   </fieldset>
    <label class="batch-tolerance-switch"><input id="batch-use-tolerances" name="useTolerances" type="checkbox" aria-controls="batch-tolerances">模拟公差</label>
    <fieldset id="batch-tolerances" class="batch-tolerances" disabled hidden>
     <legend>倍率范围（%）</legend>
@@ -46,6 +56,7 @@
   <section class="batch-results" data-results hidden>
    <div class="batch-progress"><strong data-status role="status"></strong><span data-field="count"></span></div>
    <progress aria-label="已完成对局"></progress>
+   <p class="batch-tolerance-summary" data-frame-summary><span>模拟帧时序</span> <output></output></p>
    <p class="batch-tolerance-summary" data-tolerance-summary hidden></p>
    <dl class="batch-stats">
     <div><dt>我方胜率</dt><dd data-field="blue"></dd></div><div><dt>敌方胜率</dt><dd data-field="red"></dd></div>

@@ -1,4 +1,4 @@
-import {Colosseum,ailmentNames} from './combat.js';
+import {Colosseum,ailmentNames,colosseumFrameDelta} from './combat.js';
 import {NativeView,loadActionResources,loadResources} from './native-view.js';
 import {resultDelay} from './battle-presentation.js';
 import {formationCellAt,initialFormation,loadFormation,placeFormationMember,readFormationGrid,reorderFormation,saveFormation} from './formation.js';
@@ -23,8 +23,8 @@ const randomSeedControl=$('#random-seed'),randomSeedKey='gtcolo.random-seed';
 randomSeedControl.checked=localStorage.getItem(randomSeedKey)==='1';
 randomSeedControl.onchange=()=>localStorage.setItem(randomSeedKey,randomSeedControl.checked?'1':'0');
 const resources=new Map(),damageNumbers=[];
-const fixedStep=1/60;
-let view,game,matchHud,selected=1,paused=false,speed=1,ready=false,records=[],last=0,lastPaint=0,accumulator=0,postTime=0;
+const paintInterval=1000/60;
+let view,game,matchHud,selected=1,paused=false,speed=1,ready=false,records=[],last=0,lastPaint=0,postTime=0;
 let placements=[],formationGrids=[];
 let formationArrows=[],aggroSample=-1;
 const svgNS='http://www.w3.org/2000/svg';
@@ -310,7 +310,7 @@ async function reset(){
  for(const key of resources.keys())if(!keys.has(key))resources.delete(key);
  cards();ready=true;graphicsControl.disabled=false;$('#loading').hidden=true;$('#start').disabled=false;$('#reset').disabled=false;$('#pause').disabled=true;$('#hint').hidden=false;
  $('#battle-hud').hidden=false;matchHud.update(game);
- postTime=0;accumulator=0;updateFormationControls();
+ postTime=0;updateFormationControls();
 }
 async function applyPreset(preset,team){
  const previous=placements,previousSelected=selected;
@@ -517,17 +517,13 @@ function loop(now){
   const dt=last?Math.min(.1,(now-last)/1000):0;last=now;
   if(ready){
    expireNumbers(now);
-   if(!paused&&!view.contextLost&&game.state==='running'){
-    accumulator=Math.min(.25,accumulator+dt*speed);
-    for(let steps=0;steps<8&&accumulator>=fixedStep&&game.state==='running';steps++){
-     game.tick(fixedStep);accumulator-=fixedStep;
-    }
-   }
+   // Native Update and LateUpdate share the elapsed time of the engine frame.
+   if(dt>0&&!paused&&!view.contextLost&&game.state==='running')game.tick(colosseumFrameDelta(dt,speed));
    if(game.state==='finished'){
     postTime+=dt;
     if(postTime>=resultDelay&&$('#result').hidden){$('#result').hidden=false;$('#battle-hud').hidden=true;$('#phase').textContent='战斗结束';}
    }
-   if(now-lastPaint>=1000*fixedStep-1){
+   if(now-lastPaint>=paintInterval-1){
     lastPaint=now;
     view.render(game,game.time+postTime);
     matchHud.update(game);

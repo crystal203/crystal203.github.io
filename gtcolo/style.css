@@ -153,11 +153,14 @@ html[lang=en] .hero-card strong{overflow-wrap:anywhere}
 .batch-form{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
 .batch-form input[type="number"]{width:110px;max-width:100%;padding:.45rem .55rem;border:1px solid #657487;border-radius:5px;background:#101b2a;color:inherit;font:inherit}
 .batch-form input:focus-visible{outline:2px solid #f7d78a;outline-offset:2px}
+.batch-speed-choice{display:inline-flex;align-items:center;gap:8px}
 .batch-form .primary{background:#dfba68;color:#21190e;border-color:#ffe3a5;font-weight:700}
 .batch-tolerance-switch{display:flex;align-items:center;gap:6px}
 .batch-tolerance-switch input{accent-color:#e2bb69}
 .batch-tolerances{flex:1 1 100%;min-width:0;margin:0;padding:8px 10px;border:1px solid #354355;border-radius:5px}
 .batch-tolerances legend{color:#edcf87;padding:0 4px}
+.batch-frame-inputs{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px 10px}
+.batch-frame-inputs input[type="number"]{box-sizing:border-box;width:85px}
 .batch-tolerance-fields{display:grid;grid-template-columns:auto minmax(32px,1fr) repeat(2,64px);align-items:center;gap:6px 10px}
 .batch-tolerance-columns{grid-column:1/-1;display:grid;grid-template-columns:subgrid;color:#c0cad7;font-size:.75rem}
 .batch-tolerance-columns span:first-child{grid-column:3}
