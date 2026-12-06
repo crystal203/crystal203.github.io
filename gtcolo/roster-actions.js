@@ -2,7 +2,7 @@ import {facingVectors,resolveFacing} from '/gtlibrary/gtfx/targeting.js';
 import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
 import {stepHomingProjectile} from '/gtlibrary/gtfx/native-projectile.js';
 import {dabinAimOffsets,stunFactors} from './native-combat-resources.js';
-import {boundsDistance,boundsDistanceOnRay,boundsDistanceXZ,characterSize,dashAttackReach,dashDurationUntilWall,overlapsArea,overlapsGraphArea,pointToCharacterXZ,shortDashPath,sweepProjectile} from './movement.js';
+import {boundsDistance,boundsDistanceOnRay,boundsDistanceXZ,characterSize,dashAttackReach,dashDurationUntilWall,overlapsArea,overlapsGraphArea,pointToCharacterXZ,shortDashPath,sortCylinderHits,sweepProjectile} from './movement.js';
 
 const frame=1/60;
 // ManualGrenadeLauncherBattleAction sets the discrete stamina cost directly.
@@ -87,6 +87,10 @@ export function selectRosterActionTarget(game,u,kind,action,locked){
   if(target?.hp>0&&distance(u.position,target.position)<=range)return target;
   if(locked?.hp>0)return locked;
  }
+ if(key==='legendaryhero'){
+  const origin=center(u.position),shape={type:'Cylinder',Radius:range,Height:characterSize[1]};
+  return sortCylinderHits(game.enemies(u).filter(enemy=>overlapsGraphArea(enemy.position,origin,shape)),origin)[0];
+ }
  return game.enemies(u).filter(enemy=>overlapsArea(enemy.position,u.position,{radius:range}))
   .sort((a,b)=>distance(u.position,a.position)-distance(u.position,b.position))[0];
 }
@@ -158,14 +162,13 @@ function launch(game,u,spec,start,direction,onHit,onEnd,settings={}){
  const targets=game.units.filter(target=>target.team!==u.team);
  let state={position:start,direction,speed:settings.speed??spec.Speed??0};
  const collide=(from,to,heading)=>{
+  // Projectile.HitInfo.position is measured at the leading edge of the swept projectile.
+  const front=settings.impactAtFront&& (spec.HitBoxWidth??0)*(spec.P2w??1)/2;
+  const stepDirection=front?normalize(add(to,from,-1)):null;
+  const impactPoint=point=>front?add(point,stepDirection,front):point;
   const hit=sweepProjectile(from,to,targets,game.bounds.walls,spec,heading,hits,
-   (enemy,point)=>enemy?(onHit?.(enemy,point)??true):!!settings.stopAtWall);
-  if(hit?.target&&settings.impactAtFront){
-   // Projectile.HitInfo.position lies half a projectile width beyond its
-   // center at the moment of contact. The Lua field uses this point.
-   const width=spec.HitBoxWidth*(spec.P2w??1);
-   hit.point=add(hit.point,normalize(add(to,from,-1)),width/2);
-  }
+   (enemy,point)=>enemy?(onHit?.(enemy,impactPoint(point))??true):!!settings.stopAtWall);
+  if(hit?.target&&front)hit.point=impactPoint(hit.point);
   return hit;
  };
  const end=(hit,atLaunch=false)=>onEnd?.(hit.point,hit.target?'target':'wall',atLaunch);
@@ -173,19 +176,20 @@ function launch(game,u,spec,start,direction,onHit,onEnd,settings={}){
   const hit=collide(center(u.position),start,direction);
   if(hit){end(hit,true);return;}
  }
- function advance(t0,t){
-  if(game.state!=='running'||u.hp<=0)return;
+ let elapsed=0;
+ game.projectiles.add({bornAt:began,update(dt){
+  if(u.hp<=0)return true;
+  const previous=elapsed;
+  elapsed=Math.min(Math.fround(life),Math.fround(elapsed+Math.fround(dt)));
   const destination=typeof settings.destination==='function'?settings.destination():settings.destination;
-  const nextState=stepHomingProjectile(state,t-t0,{accel,angularSpeed,target:destination});
+  const nextState=stepHomingProjectile(state,Math.fround(elapsed-previous),{accel,angularSpeed,target:destination});
   const hit=collide(state.position,nextState.position,nextState.direction);
-  if(hit){end(hit);return;}
+  if(hit){end(hit);return true;}
   state=nextState;
-  if(t>=life){onEnd?.(state.position,'expired');return;}
-  const next=Math.min(life,t+frame);
-  game.schedule(began+next,()=>advance(t,next));
- }
- const first=Math.min(life,frame);
- game.schedule(began+first,()=>advance(0,first));
+  if(elapsed<Math.fround(life))return false;
+  onEnd?.(state.position,'expired');
+  return true;
+ }});
 }
 
 export function applyRosterBattleStart(game,u){
@@ -267,13 +271,8 @@ export function rosterAction(game,u,kind,a,options,target,module){
  const area=(center,shape,callback)=>{
   const enemies=game.enemies(u).filter(enemy=>shape.type?
    overlapsGraphArea(enemy.position,center,shape,shape.direction,shape.size):overlapsArea(enemy.position,center,shape));
-  if(shape.fieldOrder)game.sortFieldSphereHits(enemies,center,shape.Radius);
-  if(shape.fieldOrder==='cylinder'){
-   const centerDistanceSquared=enemy=>(enemy.position[0]-center[0])**2+
-    (enemy.position[1]+characterSize[1]/2-center[1])**2+(enemy.position[2]-center[2])**2;
-   enemies.sort((a,b)=>pointToCharacterXZ(center,a.position)-pointToCharacterXZ(center,b.position)||
-    centerDistanceSquared(a)-centerDistanceSquared(b));
-  }
+  if(shape.fieldOrder==='cylinder')sortCylinderHits(enemies,center);
+  else if(shape.fieldOrder)game.sortFieldSphereHits(enemies,center,shape.Radius);
   for(const enemy of enemies)callback(enemy);
   return enemies.length;
  };
@@ -448,7 +447,8 @@ function idolcaptain({game,u,kind,a,target,module,seed,forward,liveAim,special,w
    const enhanced=a.Name===game.optionById(u,320315).EnhanceActionName;
    const patient=allies.reduce((lowest,ally)=>ally.hp/ally.maxHp<lowest.hp/lowest.maxHp?ally:lowest,u);
    for(const ally of enhanced?allies:[patient]){
-    game.heal(u,ally,Math.floor(ally.maxHp*(enhanced?special.LastHealRatio:special.HealRatio)));
+    // IdolCaptainSpecialOption reads FieldObjectStatsBehaviour.MaxHpWoMod.
+    game.heal(u,ally,Math.floor(game.maxHpWithoutModifier(ally)*(enhanced?special.LastHealRatio:special.HealRatio)));
     if(enhanced)game.buff(ally,special.BuffName,u);
    }
    if(game.time-u.passiveTime<weapon.CoolTime)return;
@@ -557,15 +557,19 @@ function legendaryhero({game,u,kind,a,target,module,forward,liveAim,special,weap
  if(kind==='basic'){
   const modifier=a.ModifierBase*(1+weapon.ManualDpsMultiplier);
   if(a.AttackType==='throw'){
+   module.movementRelease=true;
    at(a.CanMoveTiming,()=>{if(u.action?.source===a)u.action.controlsMovement=false;});
    at(a.ShootTiming,()=>{
+    if(u.action?.source===a)u.action.controlsMovement=true;
     const direction=liveAim(),name=a.ThrowProjectileInfo[0].Name;
     const spec=u.resource.native.projectiles[name];
     const range=projectileRange(spec),maxHits=weapon.ShieldHitCount??3;
     function throwShield(start,direction,remaining,previous){
      shot(name,start,direction,(enemy,point)=>{
+      if(enemy.id===previous)return false;
       dmg(enemy,modifier,{stun:.4,stunFactor:stunFactors.Normal});
-      if(weapon.ManualDamageModifier)dmg(enemy,weapon.ManualDamageModifier,{damageType:'Melee',skipActionScale:true,passive:true});
+      if(weapon.ManualDamageModifier)dmg(enemy,weapon.ManualDamageModifier,{damageType:'Melee, Passive',
+       damageSourceType:'CwpOption',skipActionScale:true});
       if(remaining===maxHits&&special.ThrowDefenceBuffName){
        for(const ally of game.team(u))game.buff(ally,special.ThrowDefenceBuffName,u);
       }
@@ -573,17 +577,20 @@ function legendaryhero({game,u,kind,a,target,module,forward,liveAim,special,weap
       game.addAggro(u,enemy,dps===0?1:dps*(a.AggroMultiplier-a.ModifierBase),true);
       if(remaining<=1)return true;
       const rebound=special.ThrowDefenceBuffName?point:[enemy.position[0],point[1],enemy.position[2]];
-      const next=game.enemies(u).filter(other=>other!==enemy)
-       .map(other=>({other,gap:pointToCharacterXZ(rebound,other.position)}))
-       .filter(({gap})=>gap<=range).sort((x,y)=>x.gap-y.gap)[0]?.other;
+      let next;
+      // The Lua repeat/break leaves the outer traversal running through the ordered cylinder hits.
+      area(rebound,{type:'Cylinder',Radius:range,Height:1,fieldOrder:'cylinder'},other=>{
+       if(other!==enemy)next=other;
+      });
       if(next)throwShield(rebound,aim(rebound,next.position,direction),remaining-1,enemy.id);
       return true;
-     },null,{ignore:previous,calculateInner:previous==null});
+     },null,{calculateInner:previous==null,impactAtFront:true});
     }
     const offset=u.team===0?.5:1;
     throwShield(add(add(u.position,[0,.375,0]),direction,offset),direction,maxHits);
    });
   }else if(a.AttackType==='slash'){
+   module.movementRelease=true;
    at(a.ShootTiming,()=>{
     const direction=liveAim(),offset=u.team===0?.5:1;
     shot(a.SlashProjectileInfo[0].Name,add(center(u.position),direction,offset),direction,
@@ -592,16 +599,22 @@ function legendaryhero({game,u,kind,a,target,module,forward,liveAim,special,weap
   }else{
    module.aimUntil=a.DashTiming;
    module.actor.graphPath=[{time:0,position:[0,0,0]}];
-   const contacts=new Map(),scale=1+(a.SizeMultiplier??0);
-   const shape=a.AttackType==='thrust'?{direction:forward,length:a.Length*scale,width:a.Width*scale,fromCenter:true}:{radius:a.Radius*scale};
-   at(a.DashTiming,()=>{const direction=liveAim();if(a.AttackType==='thrust')shape.direction=direction;dash(direction,true);});
-   for(let i=0;i*frame<a.ActionDuration-a.DashTiming;i++)at(a.DashTiming+i*frame,()=>
-    area(u.position,shape,enemy=>{
-     const contact=contacts.get(enemy.id)??{count:0,next:0};
-     if(contact.count>=2||contact.next>game.time+1e-8)return;
-     contacts.set(enemy.id,{count:contact.count+1,next:game.time+.12});
+   const contacts=new Map(),scale=1+(a.SizeMultiplier??0),height=characterSize[1];
+   const shape=a.AttackType==='thrust'
+    ?{type:'RotatableCube',size:[a.Length*scale,height,a.Width*scale],direction:forward,IsCenterToSide:true}
+    :{type:'Cylinder',Radius:a.Radius*scale,Height:height,fieldOrder:'cylinder'};
+   let elapsed;
+   at(a.DashTiming,()=>{shape.direction=liveAim();dash(shape.direction,true);elapsed=0;});
+   module.updateFrame=dt=>{
+    if(elapsed==null)return;
+    elapsed=Math.fround(elapsed+Math.fround(dt));
+    area(center(u.position),shape,enemy=>{
+     const contact=contacts.get(enemy.id);
+     if(contact&&(contact.count>=2||Math.fround(elapsed-contact.at)<Math.fround(.12)))return;
+     contacts.set(enemy.id,{count:(contact?.count??0)+1,at:elapsed});
      dmg(enemy,modifier/2,{stun:.4,stunFactor:stunFactors.Normal});
-    }));
+    });
+   };
   }
  }else if(kind==='role'){
   let direction=forward;
@@ -609,7 +622,8 @@ function legendaryhero({game,u,kind,a,target,module,forward,liveAim,special,weap
   module.actor.graphPath=[{time:0,position:[0,0,0]}];
   at(0,()=>game.buff(u,a.BuffName,u));
   at(a.DashTiming,()=>{direction=liveAim();dash(direction,true);});
-  at(a.HitTiming,()=>area(u.position,{direction,length:a.Length,width:a.Width,fromCenter:true},enemy=>{
+  at(a.HitTiming,()=>area(center(u.position),{type:'RotatableCube',direction,
+   size:[a.Length,characterSize[1],a.Width],IsCenterToSide:true},enemy=>{
    const amount=dmg(enemy,a.ModifierBase*(1+a.RoleDpsMultiplier),{stun:.4,stunFactor:stunFactors.Normal});
    if(amount)game.drainShield(u,amount,a.ShieldMultiplier);
   }));
@@ -625,11 +639,11 @@ function legendaryhero({game,u,kind,a,target,module,forward,liveAim,special,weap
   module.aimUntil=a.ActionDuration;
   at(a.ActionDuration,()=>{
    const landing=target.hp>0&&distance(u.position,target.position)<=a.AttackRange?target.position:add(u.position,liveAim(),a.AttackRange);
-   const center=ground(game,landing),cylinder={type:'Cylinder',Radius:a.Radius,Height:characterSize[1],IsCenterToBottom:true};
+   const groundPoint=ground(game,landing),cylinder={type:'Cylinder',Radius:a.Radius,Height:characterSize[1],fieldOrder:'cylinder'};
    const changed=new Set(),rest=(1-a.MainDamageScale)/(a.HitTiming.length-1);
    for(const time of a.HitTiming)game.schedule(game.time+time,()=>{
     if(game.state!=='running')return;
-    area(center,cylinder,enemy=>{
+    area(center(groundPoint),cylinder,enemy=>{
      const scale=changed.has(enemy.id)?rest:a.MainDamageScale;
      changed.add(enemy.id);
      dmg(enemy,skill*scale,{ailment,ailmentRatio:scale,stun:.4,stunFactor:stunFactors.NormalEnhanced,continueAfterDeath:true});

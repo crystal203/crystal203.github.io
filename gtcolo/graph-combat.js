@@ -5,7 +5,7 @@ import {graphEase} from '/gtlibrary/gtfx/graph-preview-helpers.js';
 import {UnityRand} from '/gtlibrary/gtfx/native-random.js';
 import {stepHomingProjectile} from '/gtlibrary/gtfx/native-projectile.js';
 import {targetPositions,aimDirection} from '/gtlibrary/gtfx/targeting.js';
-import {boundsDistance,overlapsGraphArea,shortDashPath,sweepProjectile} from './movement.js';
+import {boundsDistance,overlapsGraphArea,shortDashPath,sortCylinderHits,sweepProjectile} from './movement.js';
 import {stunFactors} from './native-combat-resources.js';
 // Bounded interpreter for exported CharacterTool/VisualScripting action graphs.
 // Node types and ports define behavior; graph/actor names are only resource keys.
@@ -48,7 +48,7 @@ function compileGraph(graph){
  compiled={values,controls,byType,initialVars};compiledGraphs.set(graph,compiled);
  return compiled;
 }
-const passive=new Set(['PlaySound','PlayDefaultVoice','PlayCameraShake','SetIsControllingCharacter','SetIsRunCancelable','LockDirection','UnLockDirection','SetActionActive','SetOwnerDirection','SetLockedTarget','SetAimPoint','SetupRoleParameter','ApplyHeal','ApplyAggro','SetCwpDarken','UnSetCwpDarken','SetSupportDarken','UnsetSupportDarken','ChangeSupportCrashBehaviour','CacheAudioSource','DisposeAudioSource','PlayCameraShakeFadeout','ChangeCrashBehaviour','SetLeaderDarken','UnsetLeaderDarken','SetCustomBattleStyleAnim','SetRoleChargeIcon','SetRoleIcon','DecreaseUseLeft','ResetAggro','ApplyDrainShield','PlayVoice','RecoverMana','CureAllDebuff']);
+const passive=new Set(['PlaySound','PlayDefaultVoice','PlayCameraShake','SetIsControllingCharacter','SetIsRunCancelable','LockDirection','UnLockDirection','SetActionActive','SetOwnerDirection','SetAimPoint','SetupRoleParameter','ApplyHeal','ApplyAggro','SetCwpDarken','UnSetCwpDarken','SetSupportDarken','UnsetSupportDarken','ChangeSupportCrashBehaviour','CacheAudioSource','DisposeAudioSource','PlayCameraShakeFadeout','ChangeCrashBehaviour','SetLeaderDarken','UnsetLeaderDarken','SetCustomBattleStyleAnim','SetRoleChargeIcon','SetRoleIcon','DecreaseUseLeft','ResetAggro','ApplyDrainShield','PlayVoice','RecoverMana','CureAllDebuff']);
 export function sampleGraphPath(samples,time){
  if(!samples?.length)return [0,0,0];
  let lo=0,hi=samples.length-1;
@@ -59,7 +59,7 @@ export function sampleGraphPath(samples,time){
 export function interpretActionGraph(graph,index,options={}){
  const runner=runActionGraph(graph,index,options);
  let step=runner.next();
- while(!step.done)step=runner.next();
+ while(!step.done)step=runner.next(1/60);
  return step.value;
 }
 export function graphActionHittable(graph,index,options){
@@ -91,6 +91,7 @@ export function* runActionGraph(graph,index,options={}){
  const optionIds=new Set(options.optionIds||[]),direction=aimDirection(options,options.direction||'right',options.initialPosition);
  const positions=options.targetIds?.length?[options.targetPosition,...(options.secondaryTargets??[])]:targetPositions(options,options.direction||'right');
  const targets=positions.map((position,id)=>({position,target:true,id,elementalType:options.targetElements?.[id]??options.targetElement??'None',combatId:options.targetIds?.[id],hpRatio:options.targetHpRatios?.[id]??1})),target=targets[0];
+ let lockedTarget=options.targetIds?.[0]===null?null:target,actionDirection=direction;
  const owner={position:options.initialPosition?.slice()||[0,0,0],elementalType:options.ownerElement??'None',combatId:options.ownerId,hpRatio:options.hpRatio??1},tracks=[],clips=[],samples=[{time:0,position:owner.position.slice()}],events=[],cache=new Map(),outputs=new Map();
  const allies=(options.allies||[]).map(a=>({...a,ally:true}));
  let effects=effectMaps.get(index);
@@ -100,6 +101,7 @@ export function* runActionGraph(graph,index,options={}){
  const alpha=[],sorting=[],mirageState=createGraphMirages();let alphaValue=1;
  const recent=[],optionCooldowns=new Map(),globalFired=new Set(),pending=[],buffs=new Set(options.activeBuffs||[]),spineSamples=[];
  const live=options.live;
+ const precision=live?Math.fround:value=>value;
  const modifierScale=options.modifierScale;
  const syncPositions=()=>{
   if(!live)return;
@@ -213,8 +215,9 @@ export function* runActionGraph(graph,index,options={}){
     info[key]=[...(info[key]||[]),...Array.from({length:n.InputCount||n.inputCount||1},(_,i)=>v((first+i)+' Value'))];return info;}
    case 'ToSideDirection':return [vector(v('DirectionVector'))[0]<0?-1:1,0,0];
    case 'GetOwner':return owner;
-   case 'GetClosestTargetInBattle':case 'GetTargetForManualProj':case 'GetActionTarget':case 'GetTargetForManualMelee':case 'GetTargetForSupport':return port==='Direction'?direction:target;
-   case 'GetActionDirVector':return direction;
+   case 'GetClosestTargetInBattle':case 'GetTargetForManualProj':case 'GetTargetForManualMelee':case 'GetTargetForSupport':return port==='Direction'?direction:target;
+   case 'GetActionTarget':return port==='Direction'?actionDirection:lockedTarget;
+   case 'GetActionDirVector':return actionDirection;
    // The FX preview has no obstacle geometry. A host with a collision world
    // can supply the clipped endpoint; never substitute an enemy position.
    case 'GetClosestCollidedFieldObjects':{const origin=bound(owner,v('Pivot','Root')),delta=vector(v('Direction'));return options.clipMovement?.(origin,delta,v('EntityGroup'))??add(origin,delta);}
@@ -338,6 +341,15 @@ export function* runActionGraph(graph,index,options={}){
     events.push({type:k,time:eventTime,optionId:id,info});break;
    }
    case 'ShootProjectile':shoot(n);break;
+   case 'SetLockedTarget':{
+    // Re-lock along the current XZ bearing of the action's target.
+    if(lockedTarget?.absent)lockedTarget=null;
+    if(lockedTarget){
+     const [x,,z]=add(lockedTarget.position,owner.position,-1),gap=Math.hypot(x,z);
+     if(gap>1e-5)actionDirection=[x/gap,0,z/gap];
+    }
+    break;
+   }
    case 'SetVariable':vars[v('name')]=v('input');out('assigned');out('exit');return;
    case 'AddListItem':{const list=v('listInput');if(!Array.isArray(list))throw Error('Graph list is not an array');list.push(v('item'));outputs.set(n.$id,{listOutput:list});out('exit');return;}
    case 'ClearList':{const list=v('listInput');if(Array.isArray(list))list.length=0;out('exit');return;}
@@ -345,9 +357,29 @@ export function* runActionGraph(graph,index,options={}){
    case 'NullCheck':out(v('input')==null?'ifNull':'ifNotNull');return;
    case 'StartRoutine':for(const r of allInputs(n,'Routine'))if(r){r.active=true;r.time=0;r.old=-1e-7;r.fired.clear();}break;
    case 'EndRoutine':for(const r of allInputs(n,'Routine'))if(r)r.active=false;break;
-   case 'OnUpdateRoutine':{const previous=routine;for(let i=1;i<=(n.InputCount||1);i++){const r=v(i+' Routine');if(!r?.active)continue;routine=r;r.old=r.time===0?-1e-7:r.time;r.time+=dt;out(i+' Update');}routine=previous;out('OutputTrigger');return;}
-   case 'IsTimePassed':case 'IsTimePassedForFinishAction':{const a=routine?.old??oldTime,b=routine?.time??time,t=v('Timer');if(!Number.isFinite(t))throw Error('Invalid graph timer '+n.$id);const fired=routine?.fired||globalFired,timerKey=n.$id+':'+t;if(!fired.has(timerKey)&&t<=b+1e-9){fired.add(timerKey);const prior=eventTime;eventTime=time-(b-t);if(k==='IsTimePassedForFinishAction'){if(routine)routine.active=false;if(!finished){finished=true;end=eventTime;root('OnFinishAction');}}else out('True');eventTime=prior;}out('Exit');return;}
-   case 'IsTimeBetween':if((routine?.time??time)+1e-9>=v('MinTimer')&&(routine?.old??oldTime)<v('MaxTimer'))out('True');out('Exit');return;
+   case 'OnUpdateRoutine':{const previous=routine;for(let i=1;i<=(n.InputCount||1);i++){const r=v(i+' Routine');if(!r?.active)continue;routine=r;r.old=r.time;r.time=precision(r.time+dt);out(i+' Update');}routine=previous;out('OutputTrigger');return;}
+   case 'IsTimePassed':case 'IsTimePassedForFinishAction':{
+    const before=routine?.old??oldTime,now=routine?.time??time,timer=precision(v('Timer'));
+    if(!Number.isFinite(timer))throw Error('Invalid graph timer '+n.$id);
+    const fired=routine?.fired||globalFired,key=n.$id+':'+timer;
+    const crossed=live?(before<timer&&timer<=now||timer===0&&before===0):timer<=now+1e-9;
+    if(crossed&&!fired.has(key)){
+     fired.add(key);
+     const prior=eventTime;
+     if(!live)eventTime=time-(now-timer);
+     if(k==='IsTimePassedForFinishAction'){
+      if(routine)routine.active=false;
+      if(!finished){finished=true;end=eventTime;root('OnFinishAction');live?.finishAction?.();}
+     }else out('True');
+     eventTime=prior;
+    }
+    out('Exit');return;
+   }
+   case 'IsTimeBetween':{
+    const min=precision(v('MinTimer')),max=precision(v('MaxTimer'));
+    if((routine?.time??time)+(live?0:1e-9)>=min&&(routine?.old??oldTime)<max)out('True');
+    out('Exit');return;
+   }
    case 'PlayAnim':{const info=vars[v('AnimKey')];if(!info){events.push({type:'MissingNativeAnimation',key:v('AnimKey'),time:eventTime});break;}const track=v('AnimationTrack','Base');for(const c of clips)if(c.track===track&&c.end==null)c.end=eventTime;clips.push({name:(info.$type?.endsWith('ToolEmotionInfo')?'[emo]':'')+selected(info,'AnimationName'),start:eventTime,speed:info.Scale||1,loop:!!info.Loop,targetDuration:info.TargetDuration||undefined,track});break;}
    case 'RemoveAnim':for(const c of clips)if(c.track===v('AnimationTrack','Base')&&c.end==null)c.end=eventTime;break;
    case 'PlayEffect':effect(n);break;
@@ -379,14 +411,21 @@ export function* runActionGraph(graph,index,options={}){
    case 'WhileCollisionCalculate':case 'CollisionCalculateOnce':{
     const c=v('Calculator'),once=k==='CollisionCalculateOnce';let total=0;
     if(c&&once){c.elapsed=0;c.hits.clear();c.hitCounts.clear();c.lastHit.clear();}
-    // AreaBattleCollision advances its timer only when UpdateFrame is called.
-    if(c?.active&&!once)c.elapsed+=dt;
-    if(c&&(once||c.active&&c.elapsed<=(c.Duration??Infinity)+1e-9)){
+    // AreaBattleCollision tests the previous elapsed time, then processes the current step.
+    const duration=c?.Duration??Infinity;
+    const canStep=c?.active&&(live?c.elapsed<precision(duration):c.elapsed+dt<=duration+1e-9);
+    if(canStep&&!once)c.elapsed=precision(c.elapsed+dt);
+    if(c&&(once||canStep)){
      const p=vector(v('Position',bound(owner))),d=vector(v('Direction',direction)),size=vector(c.Size),r=options.targetRadius??.275;
-     for(const candidate of targets){
-      if(candidate.absent||(c.hitCounts.get(candidate.id)||0)>=(c.MaxHit||1)||c.elapsed-(c.lastHit.get(candidate.id)??-Infinity)<(c.DamageTerm??Infinity)-1e-9)continue;
+     const candidates=live&&c.type==='Cylinder'
+      ?sortCylinderHits(targets.filter(candidate=>!candidate.absent&&overlapsGraphArea(candidate.position,p,c,d,size)),p)
+      :targets;
+     for(const candidate of candidates){
+      const last=c.lastHit.get(candidate.id);
+      const coolingDown=last!=null&&precision(c.elapsed-last)<precision(c.DamageTerm??Infinity)-(live?0:1e-9);
+      if(candidate.absent||(c.hitCounts.get(candidate.id)||0)>=(c.MaxHit||1)||coolingDown)continue;
       if(live){
-       if(!overlapsGraphArea(candidate.position,p,c,d,size))continue;
+       if(c.type!=='Cylinder'&&!overlapsGraphArea(candidate.position,p,c,d,size))continue;
       }else{
        const diff=add(bound(candidate),p,-1),along=diff[0]*d[0]+diff[2]*d[2],across=diff[0]*d[2]-diff[2]*d[0];
        const radial=Math.hypot(along,across);
@@ -565,9 +604,9 @@ export function* runActionGraph(graph,index,options={}){
  flush();
  // Process zero-time events before the first integration step.
  dt=0;root('OnUpdateFrame');dt=1/60;emitFrame();
- if(live)yield;
- for(let frame=1;!options.optionTrigger&&frame<=3600;frame++){
-  oldTime=time;time=frame/60;eventTime=time;
+ for(let frame=1;!options.optionTrigger;frame++){
+  if(live)dt=Math.fround(yield);
+  oldTime=time;time=live?Math.fround(time+dt):frame/60;eventTime=time;
   if(!finished&&live?.cancelled?.()){
    // Ordinary cancellation closes the cast. Already-launched projectiles and secondary routines keep their lifetime.
    const castRoutine=vars.Routine_0??routines[0];
@@ -585,8 +624,7 @@ export function* runActionGraph(graph,index,options={}){
   }
   if(!options.headless||!live)samples.push({time,position:owner.position.slice()});
   if(finished&&!routines.some(r=>r.active)&&!pending.length)break;
-  if(live)yield;
-  if(frame===3600)throw Error('Action graph did not terminate'+(options.debug?JSON.stringify({recent,vars:Object.fromEntries(Object.entries(vars).filter(([k,v])=>typeof v!=='object')),routines,pending:pending.length,finished,end}):''));
+  if(time+1e-9>=60)throw Error('Action graph did not terminate'+(options.debug?JSON.stringify({recent,vars:Object.fromEntries(Object.entries(vars).filter(([k,v])=>typeof v!=='object')),routines,pending:pending.length,finished,end}):''));
  }
  for(const track of tracks){track.link.end=end;track.link.graphPath=samples;}
  return {actor:{end,clips,graphPath:samples,spinePath:spineSamples,alpha,sorting,mirages:mirageState.mirages},tracks,duration:Math.max(end,...tracks.map(t=>t.at+t.link.fxEnd)),graphTrace:{source:graph.source,events,operations,stamina:{before:staminaBefore,after:stamina}}};

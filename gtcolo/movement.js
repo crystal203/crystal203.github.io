@@ -53,6 +53,13 @@ export function pointToCharacterXZ(point,position){
   Math.max(0,Math.abs(point[2]-position[2])-characterSize[2]/2));
 }
 
+// Field.GetFieldObjectsInCylinder ranks by horizontal bounds distance, then by position.
+export function sortCylinderHits(hits,origin){
+ const positionDistance=({position:[x,y,z]})=>(x-origin[0])**2+(y-origin[1])**2+(z-origin[2])**2;
+ return hits.sort((a,b)=>pointToCharacterXZ(origin,a.position)-pointToCharacterXZ(origin,b.position)||
+  positionDistance(a)-positionDistance(b)||(a.fieldRegistrationOrder??a.combatId)-(b.fieldRegistrationOrder??b.combatId));
+}
+
 function contact(start, motion, center, extents=characterSize, axisStep=2) {
  let entry = -Infinity;
  let exit = Infinity;
