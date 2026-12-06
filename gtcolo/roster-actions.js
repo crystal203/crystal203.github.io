@@ -52,10 +52,6 @@ export function biancaWeaponFacing(game,u,action){
  return best;
 }
 
-export function normalUsesProjectile(action){
- return !!(action?.MythProjName||action?.MythProjectileInfo||action?.ProjectileInfo||action?.ThrowProjectileInfo||action?.SlashProjectileInfo||action?.ProjectileName);
-}
-
 export function selectRosterActionTarget(game,u,kind,action,locked){
  const key=u.hero.key;
  if(kind==='role'&&key==='summerandroid'){
@@ -460,11 +456,15 @@ function idolcaptain({game,u,kind,a,target,module,seed,forward,liveAim,special,w
   // ManualSoundWave uses its synchronized flag to alternate the sweep on exit.
   if(a.Angle.length>1)module.onExit=()=>{u.evaForwardSpread=!forwardSpread;};
   const rng=new UnityRand(seed),available=a.MythProjName.slice(),fps=u.resource.native.frameRate??30;
+  let castAim=forward;
+  module.aimUntil=a.ShootFrame[0]/fps;
   for(const [index,frame] of a.ShootFrame.entries()){
    const pick=rng.nextUint()%available.length,projectile=available.splice(pick,1)[0];
    const angle=a.Angle.at(forwardSpread?index:-1-index)??0;
    at(frame/fps,()=>{
-    const direction=rotate(liveAim(),angle),start=add(center(u.position),direction,.5);
+    // OnStateUpdate clears the tracked target when the first projectile has fired.
+    if(index===0)castAim=liveAim();
+    const direction=rotate(castAim,angle),start=add(center(u.position),direction,.5);
     const spec=u.resource.native.projectiles[projectile];
     shot(projectile,start,direction,enemy=>{
      const primary=a.MainDamageScale??1;

@@ -202,6 +202,15 @@ function axisRayDistance(along,across,alongExtent,acrossExtent,sign){
  return Math.max(0,-along*sign-alongExtent);
 }
 
+export function hasClearMeleeLane(unit,target,units,bounds){
+ // The penetrating flag clears the native obstacle mask for this attack check.
+ if(unit.hero.ai.IsPenetrating)return true;
+ const motion=[target.position[0]-unit.position[0],0,target.position[2]-unit.position[2]];
+ const hit=firstMovementContact(unit,motion,units,bounds);
+ // A sweep stops at the locked target's bounds before considering anything behind it.
+ return !hit||hit.unit===target;
+}
+
 export function hasClearMovement(unit,start,end,units,bounds){
  const walker=start===unit.position?unit:{team:unit.team,action:unit.action,position:start};
  const position=moveCharacter(walker,end,units,bounds);

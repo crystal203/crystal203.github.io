@@ -146,7 +146,8 @@ export function addEquipmentShield(unit, amount, expires) {
  if(amount<=0)return;
  unit.equipmentShields??=[];
  unit.equipmentShields.push({amount,expires});
- unit.equipmentShields.sort((a,b)=>a.expires-b.expires);
+ // BuffComparison orders shields by descending remaining duration.
+ unit.equipmentShields.sort((a,b)=>b.expires-a.expires);
 }
 
 export function consumeEquipmentShield(unit, amount) {

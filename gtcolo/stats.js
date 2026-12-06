@@ -83,7 +83,7 @@ export function maxStats(hero,roster,options,equipment,catalog,relicSet,accountS
  const roomAttack=roster.colosseum.DamageModifier??1,roomDefense=roster.colosseum.DefenseModifier??1;
  const rawHp=(h.Hp+flatHp)*(1+values.hp)*(1+values.final.hp);
  return {hp:Math.trunc(rawHp),rawHp,
-  defense:(h.Def+defense)*(1+values.defense)*(1+values.final.defense)*roomDefense,attack:attack*roomAttack,dps:dps*roomAttack,rawDps:dps,
+  defense:(h.Def+defense)*(1+values.defense)*(1+values.final.defense)*roomDefense,attack:attack*roomAttack,dps:dps*roomAttack,rawAttack:attack,
   recovery:(hero.spec.Recovery??0)*(spec.Recovery??0)*growthFactor(growth,weaponLevel,'recovery')*(1+values.recovery),
   critical:values.critical/100,skill:values.skill,regen:values.regen,shield:values.shield,
   shieldItem:gear.shield,battleStartShieldRates,options:totals,values,equipmentEffects,accountBonuses:applied,relicSetBonus};
