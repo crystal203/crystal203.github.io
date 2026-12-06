@@ -190,7 +190,10 @@ export function* runActionGraph(graph,index,options={}){
    // Native party selection uses PartyManager.GetPartyFor(owner).StageMembers,
    // then HpRatio or HpRatioWithShield (ARM 0x3aba77c). The preview party is a singleton.
    case 'GetLowestHpStageMember':return [owner,...allies].sort((a,b)=>a.hpRatio-b.hpRatio)[0];
-   case 'GetCharacterHpRatio':return v('Target',owner)?.hpRatio??options.hpRatio??1;
+   case 'GetCharacterHpRatio':{
+    const character=v('Target',owner);
+    return live?.hpRatio?.(character?.combatId)??character?.hpRatio??options.hpRatio??1;
+   }
    case 'IsInActiveBattle':return true;
    case 'GetCharacterMaxHpWithModifier':return options.maxHpById?.[v('Target',owner)?.combatId]??options.maxHp??1;
    case 'GetBuffStack':return live?.buffStack?.(v('Target',owner)?.combatId,v('BuffName'))??options.buffStacks?.[v('BuffName')]??0;
@@ -238,7 +241,11 @@ export function* runActionGraph(graph,index,options={}){
    case 'ScalarMultiply':case 'GenericMultiply':return v('a')*v('b');
    case 'IsExistCacheEffect':return cache.has(v('EffectKey'));
    case 'MultiplyVectorFloat':return vector(v('A',v('Vector'))).map(x=>x*v('B',v('Float',1)));
-   case 'AddVectorOffset':return add(vector(v('Position')),vector(v('Direction',direction)),v('OffsetAmount',0));
+   case 'AddVectorOffset':{
+    const position=vector(v('Position')),heading=vector(v('Direction',direction));
+    const offset=precision(v('OffsetAmount',0));
+    return position.map((value,axis)=>precision(value+precision(heading[axis]*offset)));
+   }
    case 'CalculateMovePosition':return add(bound(v('Target'),'Root'),vector(v('Direction',direction)),v('Magnitude',0));
    case 'GetEaseProgress':{const start=v('StartTime',0),stop=v('EndTime',1),t=routine?.time??time;return graphEase(v('EaseType','Linear'),(t-start)/(stop-start));}
    case 'GetRoutinePassedTime':return v('Routine')?.time||0;
@@ -345,8 +352,10 @@ export function* runActionGraph(graph,index,options={}){
     // Re-lock along the current XZ bearing of the action's target.
     if(lockedTarget?.absent)lockedTarget=null;
     if(lockedTarget){
-     const [x,,z]=add(lockedTarget.position,owner.position,-1),gap=Math.hypot(x,z);
-     if(gap>1e-5)actionDirection=[x/gap,0,z/gap];
+     const x=precision(lockedTarget.position[0]-owner.position[0]);
+     const z=precision(lockedTarget.position[2]-owner.position[2]);
+     const gap=precision(Math.sqrt(precision(precision(x*x)+precision(z*z))));
+     if(gap>precision(1e-5))actionDirection=[precision(x/gap),0,precision(z/gap)];
     }
     break;
    }

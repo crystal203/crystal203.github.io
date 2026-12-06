@@ -53,10 +53,24 @@ export function pointToCharacterXZ(point,position){
   Math.max(0,Math.abs(point[2]-position[2])-characterSize[2]/2));
 }
 
-// Field.GetFieldObjectsInCylinder ranks by horizontal bounds distance, then by position.
+function cylinderBoundsDistanceSquared(point,position){
+ const f=Math.fround;
+ const offset=axis=>{
+  const center=f(position[axis]),extent=f(characterSize[axis]/2),origin=f(point[axis]);
+  return f(origin-Math.max(f(center-extent),Math.min(f(center+extent),origin)));
+ };
+ const x=offset(0),z=offset(2);
+ return f(f(x*x)+f(z*z));
+}
+
+// Field.GetFieldObjectsInCylinder compares squared distances in single precision.
 export function sortCylinderHits(hits,origin){
- const positionDistance=({position:[x,y,z]})=>(x-origin[0])**2+(y-origin[1])**2+(z-origin[2])**2;
- return hits.sort((a,b)=>pointToCharacterXZ(origin,a.position)-pointToCharacterXZ(origin,b.position)||
+ const f=Math.fround;
+ const positionDistance=({position:[x,y,z]})=>{
+  const dx=f(f(x)-f(origin[0])),dy=f(f(y)-f(origin[1])),dz=f(f(z)-f(origin[2]));
+  return f(f(f(dx*dx)+f(dy*dy))+f(dz*dz));
+ };
+ return hits.sort((a,b)=>cylinderBoundsDistanceSquared(origin,a.position)-cylinderBoundsDistanceSquared(origin,b.position)||
   positionDistance(a)-positionDistance(b)||(a.fieldRegistrationOrder??a.combatId)-(b.fieldRegistrationOrder??b.combatId));
 }
 
@@ -92,7 +106,7 @@ function blocksCharacter(unit,other) {
   Math.abs(unit.position[1]-other.position[1])<characterSize[1];
 }
 
-function firstMovementContact(unit,motion,units,bounds){
+function firstMovementContact(unit,motion,units,bounds,ignoredTarget){
  const position = unit.position;
  let hit = null;
  for (const wall of bounds.walls || []) {
@@ -101,7 +115,7 @@ function firstMovementContact(unit,motion,units,bounds){
  }
  for (const other of units) {
   // This mode creates Player0 and Enemy0. The default masks allow same-side passage.
-  if (!blocksCharacter(unit,other)) continue;
+  if (other===ignoredTarget||!blocksCharacter(unit,other)) continue;
   const next = contact(position, motion, other.position);
   if (next && (!hit || next.time < hit.time)) hit = {time:next.time,center:other.position,extents:characterSize,unit:other};
  }
@@ -134,33 +148,47 @@ function sweep(unit,destination,units,bounds,slide=false,collision){
  return sweep({...unit,position:at},slideTo,units,bounds);
 }
 
-export function moveCharacter(unit,destination,units,bounds) {
- return sweep(unit,destination,units,bounds);
+export function moveCharacter(unit,destination,units,bounds,collision) {
+ return sweep(unit,destination,units,bounds,false,collision);
 }
 
 export function moveFollowingCharacter(unit,destination,units,bounds,collision) {
  return sweep(unit,destination,units,bounds,true,collision);
 }
 
-export function steerAroundContact(unit,target,drive,units,bounds){
- const start=unit.position;
- const hit=firstMovementContact(unit,drive,units,bounds);
- if(!hit||hit.unit===target)return drive;
- const stopper=hit.center;
- // GetAvoidDirection normalizes the vector from the obstacle toward the probe endpoint.
- const x=start[0]+drive[0]-stopper[0],z=start[2]+drive[2]-stopper[2];
- const distance=Math.hypot(x,z);
- if(distance<1e-5)return drive;
- const dx=drive[0]+.5*x/distance,dz=drive[2]+.5*z/distance;
- const length=Math.hypot(dx,dz);
- if(length<1e-5)return [0,0,0];
- return [dx/length,0,dz/length];
+export function steerAroundContact(unit,target,drive,units,bounds,weight=.5){
+ const hit=firstMovementContact(unit,drive,units,bounds,target);
+ if(!hit)return drive;
+ const [x,,z]=unit.position,[blockX,,blockZ]=hit.center;
+ // GetAvoidDirection excludes the current target and normalizes from the obstacle to the probe endpoint.
+ const f=Math.fround;
+ const length=(x,z)=>f(Math.sqrt(f(f(x*x)+f(z*z))));
+ const offsetX=f(f(x+drive[0])-blockX),offsetZ=f(f(z+drive[2])-blockZ);
+ const distance=length(offsetX,offsetZ);
+ if(distance<=1e-5)return drive;
+ const dx=f(drive[0]+f(weight*f(offsetX/distance))),dz=f(drive[2]+f(weight*f(offsetZ/distance)));
+ const magnitude=length(dx,dz);
+ return magnitude>1e-5?[f(dx/magnitude),0,f(dz/magnitude)]:[0,0,0];
+}
+
+export function positionAwayFromBlocker(unit,blocker,units,bounds){
+ const [x,y,z]=unit.position;
+ const dx=Math.fround(x-blocker.position[0]),dz=Math.fround(z-blocker.position[2]);
+ // GetEscapeDirection starts left for Up and right for other directions.
+ const side=Math.abs(dz)>Math.abs(dx)&&dz>0?-1:1;
+ // GetEscapeDirection probes one unit with the Enemy and Obstacle masks.
+ const blocked=firstMovementContact(unit,[side,0,0],unit.team===0?units:[],bounds);
+ return [Math.fround(x+(blocked?-side:side)),y,z];
 }
 
 // OakPathFinder visits the adjacent tiles in right, left, forward, back order.
 const tileDirections=[[1,0],[-1,0],[0,1],[0,-1]];
 const distanceXZ=(a,b)=>Math.hypot(a[0]-b[0],a[2]-b[2]);
-const fleeDirections=Array.from({length:12},(_,i)=>[Math.cos(i*Math.PI/6),0,Math.sin(i*Math.PI/6)]);
+// The native lookup table stores sincosf(i * float32(pi / 6)) in a Vector3.
+const fleeDirections=Array.from({length:12},(_,i)=>{
+ const angle=Math.fround(i*Math.fround(Math.PI/6));
+ return [Math.fround(Math.cos(angle)),0,Math.fround(Math.sin(angle))];
+});
 
 export function advanceShortDash(unit,dash,step,units,bounds,collision={}){
  const from=unit.position;
@@ -313,19 +341,20 @@ export function findApproachPath(unit,target,range,bounds,riskAt,checkAim,distan
 }
 
 export function selectFleeDirection(unit,target,probe,units,bounds){
- const [x,,z]=unit.position,dx=target.position[0]-x,dz=target.position[2]-z;
- const length=Math.hypot(dx,dz)||1;
- const lookahead=probe+5;
+ const f=Math.fround,[x,y,z]=unit.position;
+ const dx=f(target.position[0]-x),dy=f(target.position[1]-y),dz=f(target.position[2]-z);
+ const length=f(Math.sqrt(f(f(f(dx*dx)+f(dy*dy))+f(dz*dz))))||1;
+ const towardX=f(dx/length),towardZ=f(dz/length),lookahead=f(probe+5);
  let best=[0,0,0],bestScore=0;
  for(const direction of fleeDirections){
-  const mx=direction[0]*lookahead,mz=direction[2]*lookahead;
+  const mx=f(direction[0]*lookahead),mz=f(direction[2]*lookahead);
   const hit=firstMovementContact(unit,[mx,0,mz],units,bounds);
-  // The field query reports squared distance on a hit and the probe length on a miss.
-  const clear=hit?(hit.time*lookahead)**2:lookahead;
+  // FieldObjectDistance stores ray distance first and squared origin distance second.
+  // GetBestFleeDirection uses the first value for both clearance and scoring.
+  const clear=f(hit?hit.time*lookahead:lookahead);
   if(clear<probe)continue;
-  const toward=(dx*direction[0]+dz*direction[2])/length;
-  // GetBestFleeDirection scores the collision-shortened ray and its angle from the target.
-  const score=(1-toward)*clear;
+  const away=f(-f(towardX*direction[0])-f(towardZ*direction[2]));
+  const score=f(f(away+1)*clear);
   if(score>bestScore){best=direction;bestScore=score;}
  }
  return best;
@@ -466,7 +495,10 @@ export function overlapsGraphArea(position,center,shape,direction,size){
  if(bottom>middle+vertical/2||top<middle-vertical/2)return false;
  if(type==='RotatableCube')return overlapsArea(position,center,{direction,length:size[0],width:size[2],fromCenter:shape.IsCenterToSide});
  const dx=position[0]-center[0],dz=position[2]-center[2];
- if(pointToCharacterXZ(center,position)>radius||hole>0&&Math.hypot(dx,dz)<hole)return false;
+ const outside=type==='Cylinder'
+  ?cylinderBoundsDistanceSquared(center,position)>Math.fround(Math.fround(radius)*Math.fround(radius))
+  :pointToCharacterXZ(center,position)>radius;
+ if(outside||hole>0&&Math.hypot(dx,dz)<hole)return false;
  if(type!=='Pie'||angle>=360)return true;
 
  const halfX=characterSize[0]/2,halfZ=characterSize[2]/2,halfAngle=angle*Math.PI/360;

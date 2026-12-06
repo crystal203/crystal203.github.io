@@ -477,9 +477,11 @@ function idolcaptain({game,u,kind,a,target,module,seed,forward,liveAim,special,w
   }
  }else if(kind==='support'){
   const center=target.position.slice();
+  // BasicSupportBattleAction resolves area damage before timed party buffs.
+  at(a.CalcStartTiming,()=>area(center,{radius:a.DamageRadius},enemy=>
+   dmg(enemy,a.TotalDpsMult??a.DpsMultiplier,connect(enemy,true))));
   at(a.BuffTiming,()=>{
-   for(const ally of game.team(u))game.buff(ally,a.MythBuffName,u);
-   area(center,{radius:a.DamageRadius},enemy=>dmg(enemy,a.TotalDpsMult??a.MythDpsMultiplier,connect(enemy,true)));
+   for(const ally of game.team(u))game.buff(ally,a.TotalDpsMult?a.MythBuffName:a.BuffName,u,a.BuffLevel);
   });
  }else if(kind==='cwp'){
   at(a.SpineEventFrame.at(-1)/30,()=>{

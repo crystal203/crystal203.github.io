@@ -122,8 +122,10 @@ export function equipmentDamage(game, owner, target) {
   }
  }
  for(const {spec,level} of target.stats.equipmentEffects??[])if(spec.ScriptName==='ProtectionBaseSuperMerch') {
-  const superScale=target.stats.skill+game.buffValue(target,'SuperSkillScale','AttackScale');
-  result.defense*=1-Math.min(Math.max(0,superScale*magnitude(spec,'ReductionModifier',level)),spec.ProtectionCap);
+  // Lua reads the wearer's SuperSkillDamageMultiplier and returns a float protection factor.
+  const skillBonus=Math.max(0,game.superSkillDamageMultiplier(target)-1);
+  const protection=skillBonus*Math.fround(spec.ReductionModifierAdd)*level;
+  result.defense*=Math.fround(1-Math.min(protection,Math.fround(spec.ProtectionCap)));
  }
  return result;
 }
