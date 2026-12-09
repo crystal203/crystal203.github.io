@@ -145,6 +145,7 @@ function frontShoulders(part){
     for(let y=0;y<h;y++)for(let x=start;x<end;x++)if(rgba[(y*w+x)*4+3]){
       left=Math.min(left,x);right=Math.max(right,x+1);
     }
+    if(right<=left)continue;
     const width=right-left,pixels=new Uint8ClampedArray(width*h*4);
     for(let y=0;y<h;y++)pixels.set(rgba.subarray((y*w+left)*4,(y*w+right)*4),y*width*4);
     const q=[pointAt(part,left/w,0),pointAt(part,right/w,0),pointAt(part,left/w,1)];
@@ -169,7 +170,7 @@ function guide(rigs,rig,yaw,kind,cal,sign,side,cels){
     const farMount=sign<0&&jewelKeys.has(key)&&rig===side&&(kind==='native'||kind==='oblique');
     const source=farMount?rigs[0]:useSide?side:rig;
     if(farMount)drive(source,target);
-    const p=source===rig?native:source.parts.get(key);
+    const p=native.hidden?native:source===rig?native:source.parts.get(key);
     const bone=p.slot.bone,n=source.binds[bone.data.index];
     const baseBone={...n,worldX:n.x,worldY:n.y};
     const root=headKeys.has(key)||jewelKeys.has(key)?'neck':'pelvis';
@@ -251,11 +252,13 @@ function getGuides(solution){
 }
 const animatedCels=new WeakMap();
 function movingHead(guides,expression){
-  let cels=animatedCels.get(expression);
+  let expressions=animatedCels.get(guides);
+  if(!expressions){expressions=new WeakMap();animatedCels.set(guides,expressions);}
+  let cels=expressions.get(expression);
   if(!cels){
     cels=hanaHeadCels(headSurface(guides.side,true),expression,headSurface(guides.back),guides.sign);
     cels.native=headSurface(guides.side,false,expression);
-    animatedCels.set(expression,cels);
+    expressions.set(expression,cels);
   }
   return new Map([
     [guides.views[0].get('[base]head'),cels.native],

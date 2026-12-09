@@ -9,6 +9,7 @@ import {defaultSideAngle,solve} from '../../gtmmd/rig.mjs';
 import {width,height,actorAnchor,orbitSpeed,wrapAngle,samplePose,sampleFace,renderActor,drawSource} from '../../gtmmd/preview.mjs?v=framing';
 import {bindStage,stageCompositor} from '../../gtmmd/stage.mjs?v=framing';
 import {bindExportRegion} from '../../gtmmd/export-region.mjs';
+import {bindPartVisibility} from '../../gtmmd/part-visibility.mjs';
 import {exportMotion} from '../../gtmmd/export.mjs';
 import {offerDownload} from '../../core/export-utils.js';
 
@@ -48,6 +49,7 @@ let entries,sorted=[],wiki,selected,pack,rigs,activeSkin='',zoom=1,stages=[];
 let characterLoad,selectionId=0,motionId='walk',motionRequest=0,importId=0;
 let time=0,angle=32,playing=true,dirty=true,last=performance.now(),frameId,exportAbort;
 const face=bindFaceControls($,inspectFacing,invalidate);
+const setParts=bindPartVisibility($,visible=>{rigs=visible;invalidate();});
 
 function invalidate(){dirty=true;}
 function notice(id,text='',error=false){
@@ -110,7 +112,7 @@ function tick(now){
       dirty=false;
       try{draw();}
       catch(error){
-        rigs=null;face.setModel(new Map());setReady();
+        rigs=null;setParts(null);face.setModel(new Map());setReady();
         context.clearRect(0,0,view.width,view.height);
         notice('status',error.message,true);
       }
@@ -182,6 +184,7 @@ async function selectCharacter(entry,wanted){
   characterLoad=new AbortController();
   const {signal}=characterLoad;
   selected=entry;rigs=null;activeSkin='';
+  setParts(null);
   $('skin').disabled=true;
   $('skin').replaceChildren();
   $('stageField').hidden=true;
@@ -209,7 +212,7 @@ async function selectCharacter(entry,wanted){
       const scale=cameraScale(nextRigs);
       renderActor(new ImageData(92,74),nextRigs,rest,90,scale);
       face.setModel(prepareExpressionRig(nextRigs,next,preparePart));
-      rigs=nextRigs;zoom=scale;
+      setParts(nextRigs,entry.name);zoom=scale;
       notice('status');
     }catch(error){
       console.debug('gtMMD',entry.name,activeSkin,error);

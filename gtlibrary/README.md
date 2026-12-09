@@ -19,3 +19,9 @@
 开发工具、导入器、查找器、生成脚本、工作缓存与全部开发文档已迁到 **`E:/GTFiles/gtlibrary-workbench`**。网站运行和静态服务不依赖此目录；Agent 连接工具保留在工作台 `tools/gtvideo`。启动脚本优先读取 `GT_VIDEO_TOOLS`，其次查找相邻工作台和本机 `E:/GTFiles` 工作台；缺少工具时仍可运行网站。
 
 维护入口见 [工作台说明](E:/GTFiles/gtlibrary-workbench/README.md)，完整功能说明见 [项目指南](E:/GTFiles/gtlibrary-workbench/docs/project-guide.md)，特效制作规则和既往教训见 [交接文档](E:/GTFiles/gtlibrary-workbench/docs/fx-restoration-handoff.md) 与 [复原教训](E:/GTFiles/gtlibrary-workbench/docs/fx-restoration-lessons.md)。
+
+## 开源许可证
+
+gtlibrary 的原创代码及配套原创文档采用 [MIT 许可证](LICENSE)。
+
+《坎公骑冠剑》（Guardian Tales）的游戏美术、音频、地图和台词等素材的权利归各自权利人，使用时须遵循相应的授权条款。仓库收录的第三方代码和依赖适用各自的许可证。

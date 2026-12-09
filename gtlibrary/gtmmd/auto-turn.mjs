@@ -335,10 +335,15 @@ function paint(out,q,a,b,t,hard,chooseB,scale,ox,oy,rearSign,facePose,expression
     overPixel(out.data,dst,tex.rgba,idx);
   }
 }
-function autoLayers(solution){
-  const {rigs,sector,w,points,depths,sideAngle,yaw}=solution;
+export function registeredViews(rigs,sideAngle){
   let cached=cache.get(rigs);
   if(cached?.angle!==sideAngle){
+    if(rigs.sourceRigs){
+      const maps=registeredViews(rigs.sourceRigs,sideAngle).map((map,i)=>
+        new Map([...map].filter(([,chart])=>!rigs[i].parts.get(chart.p.key).hidden)));
+      cache.set(rigs,{angle:sideAngle,maps});
+      return maps;
+    }
     const palette=paletteFor(rigs),maps=rigs.map(r=>viewMap(r,palette));
     registerAccessories(maps,rigs,frame,sideAngle);
     const frontFace=maps[0].get(faceKey)?.p,mirroredFace=maps[3].get(faceKey)?.p;
@@ -355,7 +360,12 @@ function autoLayers(solution){
     }
     cached={angle:sideAngle,maps};cache.set(rigs,cached);
   }
-  const {maps}=cached;
+  return cached.maps;
+}
+function autoLayers(solution){
+  const {rigs,sector,w,points,depths,sideAngle,yaw}=solution;
+  const maps=registeredViews(rigs,sideAngle);
+  const bindMaps=rigs.sourceRigs?registeredViews(rigs.sourceRigs,sideAngle):maps;
   drive(solution.a,points);drive(solution.b,points);
   const left=maps[sector],right=maps[(sector+1)%4],angle=Math.min(yaw,360-yaw);
   const frontal=angle<=sideAngle,layers=[];
@@ -394,9 +404,9 @@ function autoLayers(solution){
     }
     // A trimmed, bending ponytail has a different silhouette centroid in
     // each picture. Only rigid head mounts supply a meaningful orbit centre.
-    if(key.startsWith('head-mount-')&&a&&b&&!a.faceAnchor&&!b.faceAnchor&&p.driver&&maps.slice(0,3).every(m=>m.has(key))){
+    if(key.startsWith('head-mount-')&&a&&b&&!a.faceAnchor&&!b.faceAnchor&&p.driver&&bindMaps.slice(0,3).every(m=>m.has(key))){
       const relative=(c,r)=>{const v=frame(c,c.p.setup);return (v[2]+v[4])/2-r.joints[c.p.driver[0]][0];};
-      const [front,oblique,rear]=maps.slice(0,3).map((m,i)=>relative(m.get(key),rigs[i]));
+      const [front,oblique,rear]=bindMaps.slice(0,3).map((m,i)=>relative(m.get(key),rigs[i]));
       const bias=(front+rear)/2,lateral=front-bias,depth=(oblique-bias-lateral*Math.cos(rad(sideAngle)))/Math.sin(rad(sideAngle));
       const orbit=bias+lateral*Math.cos(rad(yaw))+depth*Math.sin(rad(yaw));
       const dx=orbit-mix(relative(a,solution.a),relative(b,solution.b),w);
@@ -412,7 +422,7 @@ function autoLayers(solution){
     const side=sector===1?a:b,back=sector===1?b:a;
     if(useProfile&&key===headKey){
       const phase=smooth((angle-sideAngle)/(90-sideAngle));
-      const texture=solution.faceTextures?.get(sideMap.get(faceKey).p);
+      const texture=solution.faceTextures?.get(sideMap.get(faceKey)?.p);
       const live=texture?{texture,labels:texture.labels??expressionParts(texture).labels}:null;
       facePose={surface:side.surface,phase,farWidth:side.surface.width(angle,sideAngle),live};
       if(angle<90){first=side;last=side.profile;progress=phase;}
@@ -422,7 +432,7 @@ function autoLayers(solution){
     const clipFace=key===faceKey&&present<1?{width:present,axis:0,reverse:yaw>180}:fringeClip;
     const faceWindow=faceQuad&&a?.faceUV&&b?.faceUV&&(a.aboveFace||b.aboveFace)?localFrame(faceQuad,q):null;
     layers.push({key,q,first,last,progress,rank,rearSign,facePose,frontFace,clipFace,faceWindow});
-    if(facePose){
+    if(facePose&&sideMap.has(faceKey)){
       const face=sideMap.get(faceKey).p;
       const gap=face.rank+motionOrder(face,depths)-side.p.rank-motionOrder(side.p,depths);
       layers.push({key:faceKey,q,first,last,progress,rearSign,facePose,expressionOnly:true,

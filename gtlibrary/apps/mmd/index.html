@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>舞蹈 · gtMMD</title>
-  <link rel="stylesheet" href="style.css?v=framing">
+  <link rel="stylesheet" href="style.css?v=parts">
   <link rel="stylesheet" href="../../shared/theme.css">
   <link rel="stylesheet" href="../../shared/favorites.css">
 </head>
@@ -16,6 +16,13 @@
     <div id="characters" class="characters"></div>
     <label id="stageField" class="field" hidden><span>形态</span><select id="heroStage"></select></label>
     <label class="field"><span>皮肤</span><select id="skin" data-favorite-scope="spine/skin" disabled></select></label>
+    <details id="parts" hidden>
+      <summary>部件显示 <small id="part-count"></small></summary>
+      <input type="search" id="part-search" aria-label="搜索部件" placeholder="搜索部件或插槽">
+      <div id="part-list"></div>
+      <p id="part-empty" class="notice" hidden>没有匹配的部件</p>
+      <button id="part-reset" type="button">恢复全部显示</button>
+    </details>
   </section>
   <section class="panel viewer" aria-label="预览">
     <header><h2 id="actorName">预览</h2><output id="yaw"></output></header>
@@ -129,6 +136,6 @@
 <script src="../../gtatlas/core.js"></script>
 <script src="../../gtasset/core.js"></script>
 <script src="../../vendor/spine-webgl.js?v=3.8-utf8"></script>
-<script type="module" src="app.mjs?v=framing"></script>
+<script type="module" src="app.mjs?v=parts"></script>
 </body>
 </html>
