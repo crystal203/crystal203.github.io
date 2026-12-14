@@ -13,6 +13,37 @@ async function decodePicture(url){
   await image.decode();
   return image;
 }
+// The atlas stores (R*A,G*A,B*A,A). A plain drawImage multiplies by A again.
+// The sRGB filter restores the stored RGB at full opacity, then subtracts
+// (0,0,0,1-A) from that premultiplied result. This filter needs no pixel readback,
+// including when the atlas is a sibling file opened through file://.
+async function preparePortraitAtlas(source){
+  const canvas=document.createElement('canvas');
+  canvas.width=source.width;canvas.height=source.height;
+  const ctx=canvas.getContext('2d');
+  if('filter' in ctx){
+    ctx.filter='url(#spine-pma)';
+    ctx.drawImage(source,0,0);
+  }else{
+    // A same-origin page can also recover straight RGB without SVG filters.
+    ctx.drawImage(source,0,0);
+    let pixels;
+    try{pixels=ctx.getImageData(0,0,canvas.width,canvas.height)}
+    catch(error){
+      if(error.name==='SecurityError')return source;
+      throw error;
+    }
+    const rgba=pixels.data;
+    for(let i=0;i<rgba.length;i+=4){
+      const alpha=rgba[i+3];
+      if(alpha===0||alpha===255)continue;
+      const scale=255/alpha;
+      rgba[i]*=scale;rgba[i+1]*=scale;rgba[i+2]*=scale;
+    }
+    ctx.putImageData(pixels,0,0);
+  }
+  return typeof createImageBitmap==='function'?createImageBitmap(canvas):canvas;
+}
 const skeletons=new Map();
 async function readMotion(id){
   if(skeletons.has(id))return skeletons.get(id);
@@ -30,7 +61,8 @@ async function readMotion(id){
     const picture=sourcesFor(url).length>1?GTDelivery.image(url):decodePicture(url);
     let bytes=Uint8Array.from(atob(record.gz||record.skel),c=>c.charCodeAt(0));
     if(record.gz) bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
-    const image=await picture;
+    const source=await picture;
+    const image=ART_FRAME[id]?await preparePortraitAtlas(source):source;
     const atlas=new spine.TextureAtlas(record.atlas,()=>({getImage:()=>image,setFilters(){},setWraps(){},dispose(){}}));
     const data=new spine.SkeletonBinary(new spine.AtlasAttachmentLoader(atlas)).readSkeletonData(bytes);
     return {image,data,skin:record.skin};

@@ -7,6 +7,15 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <defs>
+    <filter id="spine-pma" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feColorMatrix in="SourceGraphic" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 1" result="rgb"/>
+      <feColorMatrix in="SourceAlpha" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -1 1" result="inverseAlpha"/>
+      <feComposite in="rgb" in2="inverseAlpha" operator="arithmetic" k2="1" k3="-1"/>
+    </filter>
+  </defs>
+</svg>
 <main id="game">
   <section id="shop"></section>
   <section id="cinema" hidden>
