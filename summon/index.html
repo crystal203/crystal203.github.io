@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>坎公骑冠剑 · 召唤模拟器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="game">
+  <section id="shop"></section>
+  <section id="cinema" hidden>
+    <canvas id="world" width="1280" height="720"></canvas>
+    <div id="overlay"></div>
+    <button id="skip" data-act="skip">跳过</button>
+  </section>
+  <section id="results" hidden></section>
+  <div id="modal" hidden></div>
+  <div id="toast" role="status"></div>
+</main>
+<script src="../gtlibrary/vendor/spine-webgl.js"></script>
+<script src="../gtlibrary/core/delivery-config.js"></script>
+<script src="../gtlibrary/core/delivery.js"></script>
+<script src="catalog.js"></script>
+<script src="assets.js"></script>
+<script src="lobby-data.js"></script>
+<script src="theatre-data.js"></script>
+<script src="native-data.js"></script>
+<script src="renew-data.js"></script>
+<script src="renew.js"></script>
+<script src="theatre.js"></script>
+<script src="framing.js"></script>
+<script src="motion.js"></script>
+<script src="rates.js"></script>
+<script src="rules.js"></script>
+<script src="skin.js"></script>
+<script src="app.js"></script>
+<script src="stage-data.js"></script>
+<script src="stage.js"></script>
+<script src="show.js"></script>
+</body>
+</html>
