@@ -241,6 +241,7 @@ function choose(type,currency=state.mode===2?'pick':'mile'){
   draft=visibleWishes(k);
   const pool=all[k].filter(v=>k?v.select:v.rank===2);
   list=wish?pool:shopView?storeProducts():reward?GT.boxes[claimAt===20?0:1].Rewards.map(row=>get(row.CharacterId||row.ItemId)).filter(Boolean):type==='collection'?pools[k].flat().reverse():groups().flatMap(g=>g.rows).reverse();
+  if(type==='collection'&&k===1)list=list.filter(v=>v.stars>=2);
   list=list.filter(eligibleEntry);
   const title=wish?'选择'+kinds[k]+'心愿单':shopView?'心灵券商店':reward?'新手冲刺 · 选择奖励':type==='range'?modes[m]+' · '+kinds[k]+'召唤范围':kinds[k]+'召唤图鉴';
   const count=list.filter(collected).length;
